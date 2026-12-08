@@ -5,7 +5,7 @@ import numpy as np
 
 import helpers  # noqa: F401  (puts src on sys.path)
 from astroview_lite.stretch import (
-    LUT_SIZE, build_lut, display_limits, finite_minmax, render, sample_pixels, zscale,
+    LUT_SIZE, build_lut, color_table, display_limits, finite_minmax, render, sample_pixels, zscale,
 )
 
 
@@ -112,6 +112,21 @@ class LutTests(unittest.TestCase):
             self.assertEqual(lut.shape, (LUT_SIZE,), name)
             self.assertTrue(np.all(np.diff(lut.astype(int)) >= 0), name)
             self.assertEqual((lut[0], lut[-1]), (0, 255), name)
+
+
+class ColorTableTests(unittest.TestCase):
+    def test_default_is_identity(self):
+        self.assertEqual(color_table(), [0xFF000000 | i * 0x010101 for i in range(256)])
+
+    def test_contrast_and_bias(self):
+        steep = color_table(3.0, 0.5)  # entry i becomes 3 i - 255: exact, no rounding ties
+        self.assertEqual(steep[0] & 0xFF, 0)
+        self.assertEqual(steep[100] & 0xFF, 45)
+        self.assertEqual(steep[120] & 0xFF, 105)
+        self.assertEqual(steep[200] & 0xFF, 255)
+        brighter = color_table(1.0, 0.3)
+        self.assertEqual(brighter[0] & 0xFF, 51)  # 0.2 * 255
+        self.assertTrue(all(value >> 24 == 0xFF for value in brighter))  # opaque grey
 
 
 if __name__ == "__main__":

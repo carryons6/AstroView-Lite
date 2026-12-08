@@ -1,0 +1,584 @@
+"""Find, load and guard plugins (experimental; see ``plugin_api``).
+
+Plugins are folders with a ``plugin.json`` manifest, looked up in:
+  * the folders listed in the ASTROVIEW_LITE_PLUGINS environment variable;
+  * the persistent installation directory (beside the portable executable,
+    in a source checkout, or in the installed application's user data).
+A folder there means the plugin is on; deleting it turns it off. Starting
+with ``--safe-mode`` loads none. Plugins listed in a manifest's ``requires``
+load first; when one of them is missing or fails, the dependent plugin is not
+loaded either.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import importlib.util
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any, Callable
+
+from PySide6.QtCore import QObject, QPointF, QSettings, QStandardPaths, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QKeySequence
+
+from .canvas import HudPanel, OverlayCircle
+from .plugin_api import API_VERSION, DisplaySnapshot, FrameView, PluginContext
+from .plugin_import import PluginImportError, install_package
+
+MANIFEST = "plugin.json"
+PLUGINS_FOLDER = "plugins"
+ENV_DIRS = "ASTROVIEW_LITE_PLUGINS"
+MAX_FAILURES = 3  # failed callbacks before a plugin is switched off for the session
+MODULE_PREFIX = "astroview_lite_plugin_"
+SHORTCUTS_TEXT = "插件快捷键…"
+_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_PORTABLE = QKeySequence.SequenceFormat.PortableText
+_NATIVE = QKeySequence.SequenceFormat.NativeText
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class PluginInfo:
+    id: str
+    folder: Path
+    name: str = ""
+    version: str = ""
+    module: str = ""
+    api_version: int | None = None
+    requires: list[str] = field(default_factory=list)
+    status: str = "found"  # found, loaded, failed, incompatible, invalid, duplicate, disabled
+    error: str = ""
+    warnings: list[str] = field(default_factory=list)
+    failures: int = 0
+    actions: list[QAction] = field(default_factory=list, repr=False)
+    module_object: object = field(default=None, repr=False)
+    waiting_for_dependencies: bool = field(default=False, repr=False)
+
+
+@dataclass
+class HudState:
+    """What a plugin asked its information panel to show (see ``plugin_api.Hud``)."""
+
+    title: str = ""
+    rows: tuple[tuple[str, str], ...] = ()
+    visible: bool = False
+    on_click: Callable[[], None] | None = field(default=None, repr=False)
+
+
+def install_directory() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / PLUGINS_FOLDER
+    root = Path(__file__).resolve().parents[2]
+    if (root / "pyproject.toml").is_file() and (root / "src" / "astroview_lite").is_dir():
+        return root / PLUGINS_FOLDER
+    app_data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+    return Path(app_data) / PLUGINS_FOLDER
+
+
+def default_dirs() -> list[Path]:
+    dirs = [Path(p) for p in os.environ.get(ENV_DIRS, "").split(os.pathsep) if p.strip()]
+    return [*dirs, install_directory()]
+
+
+def read_manifest(folder: Path) -> PluginInfo:
+    info = PluginInfo(id=folder.name, folder=folder)
+    try:
+        data = json.loads((folder / MANIFEST).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        info.status, info.error = "invalid", f"无法读取 {MANIFEST}：{exc}"
+        return info
+    if not isinstance(data, dict):
+        info.status, info.error = "invalid", f"{MANIFEST} 不是 JSON 对象"
+        return info
+    info.id = str(data.get("id", ""))
+    info.name = str(data.get("name") or info.id)
+    info.version = str(data.get("version", ""))
+    info.module = str(data.get("module") or info.id)
+    api = data.get("api_version")
+    info.api_version = api if isinstance(api, int) and not isinstance(api, bool) else None
+    requires = data.get("requires", [])
+    if not _NAME.fullmatch(info.id) or not _NAME.fullmatch(info.module):
+        info.status = "invalid"
+        info.error = "id 和 module 须为小写字母开头，只含小写字母、数字和下划线"
+    elif info.api_version is None:
+        info.status, info.error = "invalid", "缺少整数 api_version"
+    elif info.api_version != API_VERSION:
+        info.status = "incompatible"
+        info.error = f"需要插件 API {info.api_version}，本程序提供 {API_VERSION}"
+    elif not (isinstance(requires, list) and all(isinstance(r, str) and _NAME.fullmatch(r) for r in requires)):
+        info.status, info.error = "invalid", "requires 须为插件 id 列表"
+    else:
+        info.requires = list(dict.fromkeys(requires))
+    return info
+
+
+def validate_install_manifest(folder: Path) -> str:
+    """Validate a staged plugin's manifest and entry module and return its install ID."""
+    info = read_manifest(folder)
+    if info.status != "found":
+        raise PluginImportError(info.error)
+    if not ((folder / f"{info.module}.py").is_file() or (folder / info.module / "__init__.py").is_file()):
+        raise PluginImportError(f"插件 {info.id} 缺少模块 {info.module}")
+    return info.id
+
+
+def discover(dirs: list[Path]) -> list[PluginInfo]:
+    """Every plugin folder in ``dirs``, in order; the first of two with the same id wins."""
+    found: list[PluginInfo] = []
+    seen: set[str] = set()
+    for directory in dirs:
+        try:
+            folders = sorted(p for p in directory.iterdir() if (p / MANIFEST).is_file())
+        except OSError:
+            continue
+        for folder in folders:
+            info = read_manifest(folder)
+            if info.status == "found" and info.id in seen:
+                info.status, info.error = "duplicate", "已有同名插件"
+            if info.status == "found":
+                seen.add(info.id)
+            found.append(info)
+    return found
+
+
+def _import(info: PluginInfo):
+    name = MODULE_PREFIX + info.id
+    package = info.folder / info.module / "__init__.py"
+    if package.is_file():
+        spec = importlib.util.spec_from_file_location(
+            name, package, submodule_search_locations=[str(package.parent)])
+    else:
+        spec = importlib.util.spec_from_file_location(name, info.folder / f"{info.module}.py")
+    if spec is None or spec.loader is None:
+        raise ImportError(f"找不到模块 {info.module}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def _describe(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _frame_identity(frame) -> tuple | None:
+    if frame is None:
+        return None
+    return frame.path, frame.hdu_index, frame.plane, frame.width, frame.height
+
+
+def to_data(frame, u: float, v: float) -> tuple[float, float]:
+    """Canvas image position (top-left origin, pixel i spans [i, i + 1)) to plugin pixel coordinates."""
+    return (u - 0.5, frame.height - v - 0.5) if frame.is_fits else (u - 0.5, v - 0.5)
+
+
+def to_canvas(frame, x: float, y: float) -> tuple[float, float]:
+    return (x + 0.5, frame.height - y - 0.5) if frame.is_fits else (x + 0.5, y + 0.5)
+
+
+class PluginHost(QObject):
+    """Loads plugins into one window and keeps their failures away from it."""
+
+    pluginsChanged = Signal()
+
+    def __init__(self, window, settings: QSettings | None = None):
+        super().__init__(window)
+        self.window = window
+        self.settings = settings if settings is not None else QSettings()
+        self.plugins: list[PluginInfo] = []
+        self.services: dict[str, tuple[str, Any]] = {}  # name -> (plugin id, object)
+        self.shortcuts_action: QAction | None = None
+        # Replaceable for tests and the packaged smoke test.
+        self.save_dialog: Callable[[str, str, str], str] = self._file_dialog
+        self._pick: tuple[PluginInfo, Callable[[float, float], None]] | None = None
+        self._overlays: dict[str, list[OverlayCircle]] = {}
+        self._overlay_frame: tuple | None = None
+        self._huds: dict[str, HudState] = {}
+        self._frame_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
+        self._shown_frame: tuple | None = _frame_identity(window.frame)
+        window.frameChanged.connect(self._on_frame_changed)
+        window.canvas.picked.connect(self._on_picked)
+        window.canvas.pickCancelled.connect(self._on_pick_cancelled)
+        window.canvas.hudClicked.connect(self._on_hud_clicked)
+
+    # ------------------------------------------------------------ loading
+    def load(self, dirs: list[Path] | None = None) -> list[PluginInfo]:
+        known = {info.folder.resolve() for info in self.plugins}
+        claimed = {info.id for info in self.plugins if info.status not in ("invalid", "incompatible", "duplicate")}
+        found = []
+        for info in discover(default_dirs() if dirs is None else dirs):
+            folder = info.folder.resolve()
+            if folder in known:
+                continue
+            known.add(folder)
+            if info.status == "found" and info.id in claimed:
+                info.status, info.error = "duplicate", "已有同名插件"
+            if info.status == "found":
+                claimed.add(info.id)
+            found.append(info)
+        waiting = [info for info in self.plugins if info.waiting_for_dependencies] if found else []
+        for info in waiting:
+            info.status, info.error, info.waiting_for_dependencies = "found", "", False
+        self.plugins.extend(found)
+        for info in found:
+            if info.status not in ("found",):
+                log.warning("plugin %s not loaded: %s", info.folder, info.error)
+        for info in self._load_order([i for i in [*found, *waiting] if i.status == "found"]):
+            self._load_one(info)
+        self._add_shortcuts_action()
+        self._refresh_enabled()
+        self.pluginsChanged.emit()
+        return self.plugins
+
+    def import_plugin(self, source: Path) -> list[PluginInfo]:
+        """Install a directory or ZIP, then return its plugins and newly loadable dependants."""
+        dirs = default_dirs()
+        existing = {}
+        for info in [*self.plugins, *discover(dirs)]:
+            existing.setdefault(info.id, info.folder)
+        waiting = [info for info in self.plugins if info.waiting_for_dependencies]
+        installed = install_package(Path(source), install_directory(), validate_install_manifest, existing)
+        self.load(dirs)
+        paths = {path.resolve() for path in installed}
+        return ([info for info in self.plugins if info.folder.resolve() in paths]
+                + [info for info in waiting if info.status == "loaded"])
+
+    def _load_order(self, candidates: list[PluginInfo]) -> list[PluginInfo]:
+        """Dependencies before dependants; plugins in a cycle are marked failed."""
+        by_id = {info.id: info for info in candidates}
+        order: list[PluginInfo] = []
+        state: dict[str, str] = {}  # visiting, done
+
+        def visit(info: PluginInfo, chain: list[str]) -> None:
+            if state.get(info.id) == "done":
+                return
+            if state.get(info.id) == "visiting":
+                cycle = chain[chain.index(info.id):] + [info.id]
+                for plugin_id in cycle[:-1]:
+                    by_id[plugin_id].status = "failed"
+                    by_id[plugin_id].error = "循环依赖：" + " → ".join(cycle)
+                    log.warning("plugin %s not loaded: %s", plugin_id, by_id[plugin_id].error)
+                return
+            state[info.id] = "visiting"
+            for dependency in info.requires:
+                if dependency in by_id:
+                    visit(by_id[dependency], chain + [info.id])
+            state[info.id] = "done"
+            order.append(info)
+
+        for info in candidates:
+            visit(info, [])
+        return order
+
+    def _load_one(self, info: PluginInfo) -> None:
+        if info.status != "found":
+            return
+        for dependency in info.requires:
+            other = self.get(dependency)
+            if other is None:
+                info.status, info.error = "failed", f"缺少依赖插件 {dependency}"
+            elif other.status != "loaded":
+                info.status, info.error = "failed", f"依赖插件 {dependency} 未能加载：{other.error}"
+            if info.status == "failed":
+                info.waiting_for_dependencies = True
+                log.warning("plugin %s not loaded: %s", info.id, info.error)
+                return
+        try:
+            info.module_object = _import(info)
+            register = getattr(info.module_object, "register", None)
+            if not callable(register):
+                raise AttributeError("模块没有 register(context) 函数")
+            register(PluginContext(self, info))
+        except Exception as exc:
+            self._unload(info)
+            info.status, info.error = "failed", _describe(exc)
+            log.exception("plugin %s failed to load", info.id)
+            return
+        info.status = "loaded"
+        for warning in info.warnings:
+            log.warning("plugin %s: %s", info.id, warning)
+
+    def loaded(self) -> list[str]:
+        return [info.id for info in self.plugins if info.status == "loaded"]
+
+    def get(self, plugin_id: str) -> PluginInfo | None:
+        matches = [info for info in self.plugins if info.id == plugin_id and info.status != "duplicate"]
+        return next((info for info in matches if info.status not in ("invalid", "incompatible")),
+                    matches[0] if matches else None)
+
+    # ------------------------------------------------------ for PluginContext
+    def add_action(self, info: PluginInfo, text: str, callback: Callable[[], None], *,
+                   shortcut: str = "", tip: str = "", needs_image: bool = False, name: str = "") -> QAction:
+        action = QAction(text, self.window)
+        action.setProperty("needsImage", bool(needs_image))
+        action.setProperty("pluginId", info.id)
+        action.setProperty("actionName", name or text)
+        action.setProperty("defaultShortcut", QKeySequence(shortcut).toString(_PORTABLE) if shortcut else "")
+        action.setProperty("tip", tip or text)
+        stored = self.settings.value(self.shortcut_key(action))
+        wanted = shortcut if stored is None else str(stored)
+        error = self.apply_shortcut(action, wanted)
+        if error:
+            info.warnings.append(error)
+        action.triggered.connect(lambda _=False: self._call(info, callback))
+        self.window.addAction(action)  # the shortcut works anywhere in the window
+        self.window.plugin_actions.append(action)
+        info.actions.append(action)
+        return action
+
+    def snapshot(self) -> DisplaySnapshot | None:
+        return self.window.display_snapshot()
+
+    def frame_view(self) -> FrameView | None:
+        frame = self.window.frame
+        if frame is None:
+            return None
+        data = None
+        if frame.is_fits and frame.data is not None:
+            data = frame.data.view()
+            data.flags.writeable = False
+        return FrameView(path=frame.path, kind=frame.kind, width=frame.width, height=frame.height,
+                         data=data, hdu=frame.hdu_index if frame.is_fits else None, plane=frame.plane,
+                         unit=frame.unit, wcs=frame.wcs)
+
+    def ask_save_path(self, caption: str, suggested: Path, file_filter: str) -> Path | None:
+        chosen = self.save_dialog(caption, str(suggested), file_filter)
+        return Path(chosen) if chosen else None
+
+    def toast(self, text: str) -> None:
+        self.window.canvas.show_toast(text, 2500)
+
+    def provide(self, info: PluginInfo, name: str, service: Any) -> None:
+        owner = self.services.get(name)
+        if owner is not None and owner[0] != info.id:
+            raise ValueError(f"服务“{name}”已由插件 {owner[0]} 提供")
+        self.services[name] = (info.id, service)
+
+    def service(self, name: str) -> Any:
+        if name not in self.services:
+            raise LookupError(f"没有名为“{name}”的服务；提供它的插件须已启用，并写在 requires 中")
+        return self.services[name][1]
+
+    # ------------------------------------------------------------ picking
+    def pick_point(self, info: PluginInfo, callback: Callable[[float, float], None], prompt: str) -> None:
+        self.window.canvas.begin_pick(prompt)  # cancels a running pick, which clears self._pick
+        self._pick = (info, callback)
+
+    def is_picking(self, info: PluginInfo) -> bool:
+        return self._pick is not None and self._pick[0] is info
+
+    def cancel_pick(self, info: PluginInfo) -> None:
+        if self.is_picking(info):
+            self.window.canvas.cancel_pick()
+
+    def _on_picked(self, point: QPointF) -> None:
+        pick, self._pick = self._pick, None
+        frame = self.window.frame
+        if pick is None or frame is None or not (0 <= point.x() < frame.width and 0 <= point.y() < frame.height):
+            return
+        info, callback = pick
+        x, y = to_data(frame, point.x(), point.y())
+        self._call(info, lambda: callback(x, y))
+
+    def _on_pick_cancelled(self) -> None:
+        self._pick = None
+
+    # ----------------------------------------------------------- overlays
+    def overlay_add_circle(self, info: PluginInfo, x: float, y: float, radius: float,
+                           color: QColor, width: float) -> None:
+        frame = self.window.frame
+        if frame is None:
+            raise RuntimeError("没有显示中的图像")
+        identity = _frame_identity(frame)
+        if identity != self._overlay_frame:
+            self._clear_overlays()
+            self._overlay_frame = identity
+        u, v = to_canvas(frame, x, y)
+        shapes = self._overlays.setdefault(info.id, [])
+        shapes.append(OverlayCircle(u, v, float(radius), QColor(color), float(width)))
+        self.window.canvas.set_overlay(info.id, shapes)
+
+    def overlay_clear(self, info: PluginInfo) -> None:
+        self._overlays.pop(info.id, None)
+        self.window.canvas.set_overlay(info.id, [])
+
+    def overlay_count(self, info: PluginInfo) -> int:
+        return len(self._overlays.get(info.id, []))
+
+    def _clear_overlays(self) -> None:
+        for plugin_id in list(self._overlays):
+            self.window.canvas.set_overlay(plugin_id, [])
+        self._overlays.clear()
+
+    # ------------------------------------------- HUD panels (experimental)
+    def hud_update(self, info: PluginInfo, **changes) -> None:
+        state = self._huds.setdefault(info.id, HudState())
+        for name, value in changes.items():
+            setattr(state, name, value)
+        self._show_hud(info)
+
+    def hud_visible(self, info: PluginInfo) -> bool:
+        state = self._huds.get(info.id)
+        return state is not None and state.visible
+
+    def hud_on_click(self, info: PluginInfo, callback: Callable[[], None] | None) -> None:
+        self.hud_update(info, on_click=callback)
+
+    def hud_state(self, plugin_id: str) -> HudState | None:
+        return self._huds.get(plugin_id)
+
+    def on_frame_changed(self, info: PluginInfo, callback: Callable[[], None]) -> None:
+        self._frame_callbacks.append((info, callback))
+
+    def _show_hud(self, info: PluginInfo) -> None:
+        """Put the plugin's panel on the canvas, or take it off when hidden or the plugin is not running."""
+        state = self._huds.get(info.id)
+        panel = None
+        # "found": still registering; a failure there removes the panel again (_unload).
+        if state is not None and state.visible and info.status in ("found", "loaded"):
+            order = next((i for i, other in enumerate(self.plugins) if other is info), len(self.plugins))
+            panel = HudPanel(state.title, state.rows, order, state.on_click is not None)
+        self.window.canvas.set_hud(info.id, panel)
+
+    def _on_hud_clicked(self, plugin_id: str) -> None:
+        info, state = self.get(plugin_id), self._huds.get(plugin_id)
+        if info is not None and state is not None and state.on_click is not None:
+            self._call(info, state.on_click)
+
+    # ---------------------------------------------------------- shortcuts
+    def shortcut_key(self, action: QAction) -> str:
+        return f"plugins/{action.property('pluginId')}/shortcuts/{action.property('actionName')}"
+
+    def plugin_shortcut_actions(self) -> list[QAction]:
+        """Plugin actions whose shortcut the user may change."""
+        return [action for info in self.plugins if info.status in ("loaded", "disabled")
+                for action in info.actions]
+
+    def shortcut_owner(self, sequence: QKeySequence, exclude: QAction | None = None) -> str:
+        """The name of the action using ``sequence`` in this window, or ""."""
+        text = sequence.toString(_PORTABLE)
+        for action in self.window.actions():
+            if action is exclude:
+                continue
+            if any(s.toString(_PORTABLE) == text for s in action.shortcuts()):
+                return action.text().strip("‹› ") or action.toolTip()
+        return ""
+
+    def apply_shortcut(self, action: QAction, text: str) -> str:
+        """Put ``text`` ("" for none) on ``action``; an error message instead when it cannot be used."""
+        sequence = QKeySequence(text) if text else QKeySequence()
+        if text and sequence.isEmpty():
+            return f"无法识别的快捷键 {text!r}，已忽略"
+        if not sequence.isEmpty():
+            owner = self.shortcut_owner(sequence, exclude=action)
+            if owner:
+                return f"快捷键 {sequence.toString(_NATIVE)} 已被“{owner}”占用，已忽略"
+        action.setShortcut(sequence)
+        tip = action.property("tip") or action.text()
+        action.setToolTip(f"{tip}  ({sequence.toString(_NATIVE)})" if not sequence.isEmpty() else tip)
+        return ""
+
+    def set_shortcut(self, action: QAction, text: str) -> str:
+        """Change a plugin action's shortcut and remember it; returns an error message or ""."""
+        portable = QKeySequence(text).toString(_PORTABLE) if text else ""
+        error = self.apply_shortcut(action, portable)
+        if error:
+            return error
+        if portable == (action.property("defaultShortcut") or ""):
+            self.settings.remove(self.shortcut_key(action))
+        else:
+            self.settings.setValue(self.shortcut_key(action), portable)
+        return ""
+
+    def reset_shortcut(self, action: QAction) -> str:
+        return self.set_shortcut(action, action.property("defaultShortcut") or "")
+
+    def _add_shortcuts_action(self) -> None:
+        if self.shortcuts_action is not None or not self.plugin_shortcut_actions():
+            return
+        action = QAction(SHORTCUTS_TEXT, self.window)
+        action.setToolTip("更改插件功能的快捷键")
+        action.triggered.connect(self.edit_shortcuts)
+        self.window.addAction(action)
+        self.window.plugin_actions.append(action)
+        self.shortcuts_action = action
+
+    def edit_shortcuts(self) -> None:
+        from .plugin_dialogs import ShortcutDialog
+        ShortcutDialog(self, self.window).exec()
+
+    # ------------------------------------------------------------ guarding
+    def _call(self, info: PluginInfo, callback: Callable[[], None]) -> None:
+        if info.status != "loaded":
+            return
+        try:
+            callback()
+        except Exception as exc:
+            info.failures += 1
+            info.error = _describe(exc)
+            log.exception("plugin %s failed", info.id)
+            if info.failures >= MAX_FAILURES:
+                info.status = "disabled"
+                for action in info.actions:
+                    action.setEnabled(False)
+                if self._pick is not None and self._pick[0] is info:
+                    self.window.canvas.cancel_pick()
+                self._show_hud(info)  # removes the panel
+                self.toast(f"插件“{info.name}”多次出错，本次运行中已停用")
+            else:
+                self.toast(f"插件“{info.name}”出错：{exc}")
+
+    def _unload(self, info: PluginInfo) -> None:
+        """Undo what a plugin did before its registration failed."""
+        for action in info.actions:
+            self.window.removeAction(action)
+            if action in self.window.plugin_actions:
+                self.window.plugin_actions.remove(action)
+            action.deleteLater()
+        info.actions.clear()
+        for name in [n for n, (owner, _) in self.services.items() if owner == info.id]:
+            del self.services[name]
+        if self._pick is not None and self._pick[0] is info:
+            self.window.canvas.cancel_pick()
+        self.overlay_clear(info)
+        self._huds.pop(info.id, None)
+        self.window.canvas.set_hud(info.id, None)
+        self._frame_callbacks = [(owner, cb) for owner, cb in self._frame_callbacks if owner is not info]
+
+    def _on_frame_changed(self) -> None:
+        identity = _frame_identity(self.window.frame)
+        if identity != self._overlay_frame:
+            self._clear_overlays()
+            self._overlay_frame = None
+        if identity != self._shown_frame:  # another image, HDU or plane; not new display settings
+            self._shown_frame = identity
+            for info, callback in list(self._frame_callbacks):
+                self._call(info, callback)
+        self._refresh_enabled()
+
+    def _refresh_enabled(self) -> None:
+        has_image = self.window.canvas.has_image()
+        for info in self.plugins:
+            for action in info.actions:
+                action.setEnabled(info.status == "loaded"
+                                  and (has_image or not action.property("needsImage")))
+
+    def _file_dialog(self, caption: str, suggested: str, file_filter: str) -> str:
+        from PySide6.QtWidgets import QFileDialog
+        chosen, _ = QFileDialog.getSaveFileName(self.window, caption, suggested, file_filter)
+        return chosen
+
+
+def start_plugins(window, settings: QSettings | None = None) -> PluginHost:
+    """Create the host now and load plugins once the event loop runs, after the first file request."""
+    host = PluginHost(window, settings)
+    QTimer.singleShot(0, host.load)
+    return host

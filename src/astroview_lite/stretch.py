@@ -1,7 +1,8 @@
 """Map scientific pixels to 8-bit display values. Source pixels are never modified."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import math
 import os
 
@@ -24,34 +25,76 @@ INTERVALS = {
     "95": "95%",
 }
 
+DEFAULT_CONTRAST = 1.0
+DEFAULT_BIAS = 0.5
+
 LUT_SIZE = 65536
 SAMPLE_SIZE = 200_000
 _CHUNK_PIXELS = 1 << 20
 _THREADS = min(8, os.cpu_count() or 1)
 
 
-def sample_pixels(data: np.ndarray, size: int = SAMPLE_SIZE) -> np.ndarray:
+def check_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise CancelledError
+
+
+def _blocks(data: np.ndarray, cancelled: Callable[[], bool] | None):
+    # reshape(-1) can silently allocate an entire image for a transposed or
+    # reversed plane. nditer presents bounded blocks in logical row order.
+    for block in np.nditer(data, flags=["external_loop", "buffered", "zerosize_ok"],
+                           order="C", buffersize=_CHUNK_PIXELS):
+        check_cancelled(cancelled)
+        yield block
+
+
+def sample_pixels(data: np.ndarray, size: int = SAMPLE_SIZE, *,
+                  cancelled: Callable[[], bool] | None = None) -> np.ndarray:
     """Return a reproducible random sample of the finite pixels as float64."""
-    flat = data.reshape(-1)
-    if flat.size > size:
-        index = np.sort(np.random.default_rng(0).integers(0, flat.size, size))
-        values = flat[index].astype(np.float64)
-        values = values[np.isfinite(values)]
-        if values.size:
-            return values
-        # Mostly-blank images can hide all valid pixels from a sparse sample.
-    values = flat.astype(np.float64)
-    return values[np.isfinite(values)]
+    check_cancelled(cancelled)
+    if size < 1:
+        raise ValueError("sample size must be positive")
+    if data.size <= size:
+        return data[np.isfinite(data)].astype(np.float64)
+    index = np.sort(np.random.default_rng(0).integers(0, data.size, size))
+    values = (data.reshape(-1)[index] if data.flags.c_contiguous
+              else data[np.unravel_index(index, data.shape)])
+    finite = values[np.isfinite(values)]
+    if finite.size:
+        return finite.astype(np.float64)
+
+    # Mostly blank images can hide every finite pixel from the random draw.
+    # Keep up to size values while counting, then only if necessary revisit
+    # the blocks to distribute that budget across the whole finite population.
+    sample = np.empty(size, dtype=np.float64)
+    found = 0
+    for block in _blocks(data, cancelled):
+        finite = block[np.isfinite(block)]
+        if found < size:
+            count = min(finite.size, size - found)
+            sample[found:found + count] = finite[:count]
+        found += finite.size
+    if found <= size:
+        return sample if found == size else sample[:found].copy()
+
+    ranks = np.linspace(0, found - 1, num=size, dtype=np.intp)
+    found = written = 0
+    for block in _blocks(data, cancelled):
+        finite = block[np.isfinite(block)]
+        stop = ranks.searchsorted(found + finite.size)
+        sample[written:stop] = finite[ranks[written:stop] - found]
+        found += finite.size
+        written = stop
+    return sample
 
 
-def finite_minmax(data: np.ndarray) -> tuple[float, float] | None:
-    if np.issubdtype(data.dtype, np.integer):
-        return float(data.min()), float(data.max())
+def finite_minmax(data: np.ndarray, *,
+                  cancelled: Callable[[], bool] | None = None) -> tuple[float, float] | None:
+    integer = np.issubdtype(data.dtype, np.integer)
     low, high = math.inf, -math.inf
-    flat = data.reshape(-1)
-    for start in range(0, flat.size, _CHUNK_PIXELS):
-        block = flat[start:start + _CHUNK_PIXELS]
-        block = block[np.isfinite(block)]
+    for block in _blocks(data, cancelled):
+        if not integer:
+            block = block[np.isfinite(block)]
         if block.size:
             low = min(low, float(block.min()))
             high = max(high, float(block.max()))
@@ -91,9 +134,10 @@ def zscale(values: np.ndarray, n_samples: int = 1000, contrast: float = 0.25,
     return vmin, vmax
 
 
-def display_limits(data: np.ndarray, sample: np.ndarray, interval: str) -> tuple[float, float]:
+def display_limits(data: np.ndarray, sample: np.ndarray, interval: str, *,
+                   cancelled: Callable[[], bool] | None = None) -> tuple[float, float]:
     if interval == "minmax":
-        limits = finite_minmax(data)
+        limits = finite_minmax(data, cancelled=cancelled)
         low, high = limits if limits else (0.0, 1.0)
     elif sample.size == 0:
         low, high = 0.0, 1.0
@@ -133,14 +177,30 @@ def build_lut(stretch: str, invert: bool = False, sample: np.ndarray | None = No
     return np.rint(np.clip(y, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
-def render(data: np.ndarray, limits: tuple[float, float], lut: np.ndarray) -> np.ndarray:
-    """Map ``data`` through ``limits`` and ``lut`` to a new contiguous uint8 array.
+def color_table(contrast: float = DEFAULT_CONTRAST, bias: float = DEFAULT_BIAS) -> list[int]:
+    """256 grey QRgb entries applying DS9-style contrast and bias to 8-bit display values.
+
+    A display value v in [0, 1] is shown as (v - bias) * contrast + 0.5, so a
+    lower bias brightens and a higher contrast steepens. The defaults are the
+    identity. Swapping a colour table is instant, unlike re-rendering pixels.
+    """
+    v = np.arange(256) / 255.0
+    grey = np.rint(np.clip((v - bias) * contrast + 0.5, 0.0, 1.0) * 255.0).astype(np.uint32)
+    return (0xFF000000 | (grey << 16) | (grey << 8) | grey).tolist()
+
+
+def render(data: np.ndarray, limits: tuple[float, float], lut: np.ndarray, *,
+           out: np.ndarray | None = None, cancelled: Callable[[], bool] | None = None) -> np.ndarray:
+    """Map pixels to a uint8 array, optionally writing into caller-owned rows.
 
     Work proceeds in row blocks so temporary float buffers stay small even for
     very large images. NaN pixels take the lowest display value.
     """
     height, width = data.shape
-    output = np.empty((height, width), dtype=np.uint8)
+    check_cancelled(cancelled)
+    output = out if out is not None else np.empty((height, width), dtype=np.uint8)
+    if output.shape != data.shape or output.dtype != np.uint8:
+        raise ValueError("render output must be uint8 and match the input shape")
     low, high = limits
     top = LUT_SIZE - 1
     # Work relative to a common scale so ranges near the float64 limits cannot
@@ -160,6 +220,7 @@ def render(data: np.ndarray, limits: tuple[float, float], lut: np.ndarray) -> np
     rows = max(1, _CHUNK_PIXELS // max(1, width))
 
     def convert(start: int) -> None:
+        check_cancelled(cancelled)
         block = data[start:start + rows].astype(work)
         with np.errstate(all="ignore"):
             block *= work(gain)
@@ -167,7 +228,7 @@ def render(data: np.ndarray, limits: tuple[float, float], lut: np.ndarray) -> np
             np.clip(block, 0.0, top, out=block)
         if is_float:
             np.nan_to_num(block, copy=False, nan=0.0)
-        np.take(lut, block.astype(np.uint16), out=output[start:start + rows])
+        output[start:start + rows] = lut[block.astype(np.uint16)]
 
     starts = range(0, height, rows)
     if len(starts) > 1 and _THREADS > 1:

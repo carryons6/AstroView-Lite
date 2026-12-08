@@ -1,25 +1,43 @@
-"""Read FITS images (2D HDUs and cube planes) and ordinary raster images."""
+"""Read FITS images (2D HDUs and cube planes) and ordinary raster images.
+
+Astropy is imported on first use: it is most of the start-up time, and the
+window can appear before it is needed.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import functools
 import math
+import os
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
 import warnings
 
 import numpy as np
-from astropy.io import fits
-from astropy.wcs import WCS
 from PySide6.QtGui import QImage, QImageReader
 
+if TYPE_CHECKING:
+    from astropy.io.fits import Header
+    from astropy.wcs import WCS
+
 FITS_SUFFIXES = (".fits", ".fit", ".fts", ".fz", ".fits.gz", ".fit.gz", ".fts.gz")
-_IMAGE_HDU_TYPES = (fits.PrimaryHDU, fits.ImageHDU, fits.CompImageHDU)
 _RASTER_ALLOCATION_LIMIT_MB = 4096
 
 
 class LoadError(Exception):
     """A file could not be shown; the message is meant for the user."""
+
+
+def warm_up() -> None:
+    """Import Astropy ahead of time (e.g. on a worker thread while idle)."""
+    import astropy.io.fits  # noqa: F401
+    import astropy.wcs  # noqa: F401
+
+
+def _fits():
+    from astropy.io import fits
+    return fits
 
 
 @dataclass(frozen=True)
@@ -92,15 +110,27 @@ def is_supported(path: Path) -> bool:
 
 
 def natural_key(path: Path):
-    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name.lower())]
+    # re.split with a capture group alternates text and digit runs, so the
+    # items at each position always have the same type and compare cleanly.
+    parts = re.split(r"(\d+)", path.name.lower())
+    return [int(part) if i % 2 else part for i, part in enumerate(parts)]
+
+
+def _is_file(entry: os.DirEntry) -> bool:
+    try:
+        return entry.is_file()  # no extra system call on Windows
+    except OSError:
+        return False
 
 
 def list_images(directory: Path) -> list[Path]:
     try:
-        entries = [p for p in Path(directory).iterdir() if p.is_file() and is_supported(p)]
+        with os.scandir(directory) as entries:
+            paths = [Path(entry.path) for entry in entries
+                     if _is_file(entry) and is_supported(Path(entry.name))]
     except OSError:
         return []
-    return sorted(entries, key=natural_key)
+    return sorted(paths, key=natural_key)
 
 
 def load(path: str | Path, hdu_index: int | None = None, plane: int = 0) -> Frame:
@@ -123,7 +153,9 @@ def _looks_like_fits(path: Path) -> bool:
 # ---------------------------------------------------------------------- FITS
 
 def _image_shape(hdu) -> tuple[int, ...] | None:
-    if not isinstance(hdu, _IMAGE_HDU_TYPES) or isinstance(hdu, fits.GroupsHDU):
+    fits = _fits()
+    if (not isinstance(hdu, (fits.PrimaryHDU, fits.ImageHDU, fits.CompImageHDU))
+            or isinstance(hdu, fits.GroupsHDU)):
         return None
     header = hdu.header
     naxis = header.get("NAXIS", 0)
@@ -151,7 +183,7 @@ def _read_plane(hdu, shape: tuple[int, ...], plane: int) -> np.ndarray:
         return np.asarray(hdu.data[key])
 
 
-def _header_text(header: fits.Header) -> str:
+def _header_text(header: Header) -> str:
     try:
         return header.tostring(sep="\n", endcard=False, padding=False)
     except Exception:
@@ -164,9 +196,10 @@ def _header_text(header: fits.Header) -> str:
         return "\n".join(lines)
 
 
-def _celestial_wcs(header: fits.Header) -> WCS | None:
+def _celestial_wcs(header: Header) -> WCS | None:
     if not any(key.startswith("CTYPE") for key in header):
         return None
+    from astropy.wcs import WCS
     try:
         candidate = WCS(header, naxis=2)
         candidate.wcs.set()
@@ -177,6 +210,7 @@ def _celestial_wcs(header: fits.Header) -> WCS | None:
 
 
 def load_fits(path: Path, hdu_index: int | None = None, plane: int = 0) -> Frame:
+    fits = _fits()
     with warnings.catch_warnings():
         # Real-world headers trigger many harmless verification warnings.
         warnings.simplefilter("ignore")
@@ -255,7 +289,11 @@ def _sexagesimal_dec(degrees: float) -> str:
 
 
 def format_world(wcs: WCS | None, x0: float, y0: float) -> str:
-    """Format the celestial position of a zero-based pixel position."""
+    """Format the celestial position of a zero-based pixel position.
+
+    The text has a fixed width for a given coordinate system, so a read-out
+    does not jitter while the cursor moves.
+    """
     if wcs is None:
         return ""
     try:
@@ -270,4 +308,4 @@ def format_world(wcs: WCS | None, x0: float, y0: float) -> str:
         return f"RA {_sexagesimal_ra(lon)}  Dec {_sexagesimal_dec(lat)}"
     lon_name = ctype_lon.split("-")[0] or "LON"
     lat_name = wcs.wcs.ctype[wcs.wcs.lat].upper().split("-")[0] or "LAT"
-    return f"{lon_name} {lon:.5f}°  {lat_name} {lat:+.5f}°"
+    return f"{lon_name} {lon:9.5f}°  {lat_name} {lat:+9.5f}°"

@@ -1,4 +1,7 @@
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -6,7 +9,7 @@ from astropy.io import fits
 import numpy as np
 
 from helpers import application
-from astroview_lite.loader import LoadError, format_world, list_images, load
+from astroview_lite.loader import LoadError, format_world, list_images, load, natural_key
 
 application()
 from PySide6.QtGui import QColor, QImage  # noqa: E402
@@ -85,7 +88,7 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(format_world(frame.wcs, 0.0, 0.0), "RA 10:00:00.00  Dec +02:30:00.0")
         galactic = load(self.write("gal.fits", [fits.PrimaryHDU(
             np.zeros((4, 4)), wcs_header(("GLON-CAR", "GLAT-CAR"), (10.0, -1.0)))]))
-        self.assertEqual(format_world(galactic.wcs, 0.0, 0.0), "GLON 10.00000°  GLAT -1.00000°")
+        self.assertEqual(format_world(galactic.wcs, 0.0, 0.0), "GLON  10.00000°  GLAT  -1.00000°")
         self.assertEqual(format_world(None, 0.0, 0.0), "")
 
     def test_sexagesimal_carry(self):
@@ -122,6 +125,21 @@ class LoaderTests(unittest.TestCase):
         (self.dir / "sub.fits").mkdir()
         names = [p.name for p in list_images(self.dir)]
         self.assertEqual(names, ["b.png", "c.fits.gz", "IMG1.FIT", "img2.fits", "img10.fits"])
+
+    def test_natural_key_handles_any_name(self):
+        # "²" (superscript two) passes str.isdigit() but is not a decimal digit.
+        names = ["m².fits", "10.fits", "a10b2.fits", "a10b10.fits", "1²2.fits", "a2.fits"]
+        ordered = [p.name for p in sorted((Path(n) for n in names), key=natural_key)]
+        self.assertEqual(ordered, ["1²2.fits", "10.fits", "a2.fits", "a10b2.fits", "a10b10.fits",
+                                   "m².fits"])
+
+    def test_astropy_is_imported_lazily(self):
+        # The window must be able to appear before Astropy (most of the start-up time) is loaded.
+        code = "import sys, astroview_lite.window; print('astropy' in sys.modules)"
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+                   QT_QPA_PLATFORM="offscreen")
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.stdout.strip(), "False", out.stderr)
 
 
 if __name__ == "__main__":

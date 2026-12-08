@@ -1,0 +1,298 @@
+"""Plugin API, version 1 — EXPERIMENTAL: names and behaviour may change until 1.0.
+
+A plugin is a folder with ``plugin.json`` and a Python module, placed in a
+plugins folder (``plugins`` beside the portable executable). The module
+defines ``register(context)``; it receives a :class:`PluginContext` and adds
+its menu actions there. Plugins only use this module, never the window or the
+canvas directly.
+
+``plugin.json`` holds ``id``, ``name``, ``version``, ``api_version`` (1),
+``module`` and optionally ``requires``: ids of plugins that must load first
+(for example a base plugin providing a library through :meth:`PluginContext.provide`).
+
+Pixel coordinates (x, y) used by :meth:`PluginContext.frame`,
+:meth:`PluginContext.pick_point` and overlays follow NumPy and SEP: zero-based,
+the centre of ``data[row, col]`` is at ``(col, row)``. For FITS, row 0 is FITS
+row y = 1 (drawn at the bottom), so the FITS pixel number is ``(x + 1, y + 1)``.
+For ordinary images row 0 is the top row.
+
+Threads: everything here runs on the GUI thread, including action callbacks.
+
+Experimental extension of API 1 (AstroView Lite 0.2.0): :class:`Hud`,
+:meth:`PluginContext.hud` and :meth:`PluginContext.on_frame_changed`. The
+plugin API version stays 1; a plugin that needs them checks
+``hasattr(context, "hud")`` and declines to start on an older viewer.
+
+Modules a plugin may import in the portable build: NumPy, Astropy, PySide6's
+QtCore, QtGui, QtWidgets and QtNetwork, and the parts of the standard library
+the viewer and those packages use (the build only ships what they import).
+Anything else is not shipped; a plugin may carry its own compiled modules,
+which must match the viewer's Python (CPython 3.12, 64-bit Windows, NumPy 2).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Iterable
+
+from PySide6.QtGui import QAction, QColor, QImage
+
+from . import APP_NAME, __version__ as APP_VERSION
+
+if TYPE_CHECKING:
+    import numpy as np
+    from PySide6.QtWidgets import QWidget
+
+API_VERSION = 1
+__all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplaySnapshot", "FrameView", "Hud", "Overlay",
+           "PluginContext"]
+
+
+@dataclass(frozen=True)
+class DisplaySnapshot:
+    """The image that is on screen at the moment of the call, as displayed.
+
+    ``image`` is full resolution in screen orientation (FITS row y = 1 at the
+    bottom), with stretch, display range, inversion, contrast and bias already
+    applied, and without cursor, marker or other overlays. FITS images are
+    Grayscale8; ordinary images are RGB32 or ARGB32. The image owns its pixels.
+
+    While another image or new display settings are still being prepared, the
+    snapshot still describes the image that is visible.
+    """
+
+    image: QImage
+    path: Path
+    kind: str  # "fits" or "raster"
+    hdu: int | None = None  # FITS HDU index shown
+    plane: int = 0  # cube plane shown (0-based)
+    stretch: str | None = None  # FITS only, e.g. "linear"
+    interval: str | None = None  # FITS only; ignored while ``locked`` is true
+    invert: bool = False
+    limits: tuple[float, float] | None = None  # display range used for the FITS image
+    locked: bool = False  # the range was fixed by the user, not computed
+    contrast: float = 1.0  # FITS only
+    bias: float = 0.5  # FITS only
+
+    @property
+    def is_fits(self) -> bool:
+        return self.kind == "fits"
+
+
+@dataclass(frozen=True)
+class FrameView:
+    """The frame on screen: its pixel values, read-only (see the coordinate note above).
+
+    ``data`` is the displayed FITS plane as a read-only NumPy array (copy it
+    before changing it); None for ordinary images. ``wcs`` is the celestial
+    Astropy WCS or None.
+    """
+
+    path: Path
+    kind: str
+    width: int
+    height: int
+    data: np.ndarray | None = None
+    hdu: int | None = None
+    plane: int = 0
+    unit: str = ""
+    wcs: Any = None
+
+    @property
+    def is_fits(self) -> bool:
+        return self.kind == "fits"
+
+
+class Overlay:
+    """A plugin's own drawing layer over the image (pixel coordinates as above).
+
+    Shapes stay while the same image is shown, also when its display settings
+    change, and are removed when another image, HDU or plane is shown.
+    Line widths are in screen pixels, so they look the same at every zoom.
+    """
+
+    def __init__(self, host, info):
+        self._host = host
+        self._info = info
+
+    def add_circle(self, x: float, y: float, radius: float, color: QColor | str = "#33dd55",
+                   width: float = 2.0) -> None:
+        """Circle of ``radius`` image pixels centred on pixel position (x, y)."""
+        self._host.overlay_add_circle(self._info, x, y, radius, QColor(color), width)
+
+    def clear(self) -> None:
+        self._host.overlay_clear(self._info)
+
+    def count(self) -> int:
+        return self._host.overlay_count(self._info)
+
+
+class Hud:
+    """A plugin's information panel in the top-right corner of the image.
+
+    Experimental extension of API 1 (AstroView Lite 0.2.0). Each plugin has one
+    panel, hidden until :meth:`set_visible`. Panels of several plugins are
+    stacked top to bottom in plugin load order, below the overview map while it
+    is shown; toasts are drawn over them. Panels are not part of
+    :meth:`PluginContext.snapshot` and so not of exported images.
+
+    The panel keeps its title and rows when another image is shown; the plugin
+    updates them (see :meth:`PluginContext.on_frame_changed`). The viewer
+    removes the panel when the plugin fails to register or is switched off.
+    """
+
+    def __init__(self, host, info):
+        self._host = host
+        self._info = info
+
+    def set_title(self, title: str) -> None:
+        """Heading line of the panel; "" for none."""
+        self._host.hud_update(self._info, title=str(title))
+
+    def set_rows(self, rows: Iterable[tuple[str, str]]) -> None:
+        """Replace the rows: ``(label, value)`` pairs of text.
+
+        The label is left-aligned, the value right-aligned in a fixed-width
+        font; text too long for the panel is shortened with an ellipsis.
+        ``("", "")`` draws a separator line.
+        """
+        checked = []
+        for row in rows:
+            if isinstance(row, (str, bytes)) or len(row) != 2:
+                raise TypeError(f"HUD 行须为 (标签, 数值) 二元组：{row!r}")
+            checked.append((str(row[0]), str(row[1])))
+        self._host.hud_update(self._info, rows=tuple(checked))
+
+    def set_visible(self, visible: bool) -> None:
+        self._host.hud_update(self._info, visible=bool(visible))
+
+    def is_visible(self) -> bool:
+        """True when the plugin asked for the panel to be shown (also while no image is open)."""
+        return self._host.hud_visible(self._info)
+
+    def on_click(self, callback: Callable[[], None] | None) -> None:
+        """Call ``callback()`` when the panel is clicked with the left button; None removes it.
+
+        A click on the panel does nothing else: it does not pan, pin the
+        read-out or end :meth:`PluginContext.pick_point`. Exceptions from
+        ``callback`` count as the plugin's failures, as for actions.
+        """
+        self._host.hud_on_click(self._info, callback)
+
+
+class PluginContext:
+    """What a plugin may use. One per plugin; given to ``register``."""
+
+    def __init__(self, host, info):
+        self._host = host
+        self._info = info
+        self._overlay: Overlay | None = None
+        self._hud: Hud | None = None
+
+    @property
+    def api_version(self) -> int:
+        return API_VERSION
+
+    @property
+    def plugin_id(self) -> str:
+        return self._info.id
+
+    @property
+    def plugin_dir(self) -> Path:
+        return self._info.folder
+
+    # ------------------------------------------------------------ actions
+    def add_action(self, text: str, callback: Callable[[], None], *, shortcut: str = "",
+                   tip: str = "", needs_image: bool = False, name: str = "") -> QAction:
+        """Add an entry to the image's context menu and the shortcut help.
+
+        ``shortcut`` is the default; the user can change it in “插件快捷键…”,
+        which is remembered under ``name`` (default: ``text``). A shortcut the
+        viewer already uses is dropped with a warning. With ``needs_image`` the
+        action is disabled while nothing is shown. Exceptions from ``callback``
+        are caught and reported; a plugin whose callbacks keep failing is
+        switched off for the session.
+        """
+        return self._host.add_action(self._info, text, callback, shortcut=shortcut, tip=tip,
+                                     needs_image=needs_image, name=name)
+
+    # -------------------------------------------------------- the image
+    def snapshot(self) -> DisplaySnapshot | None:
+        """The image on screen as displayed (see :class:`DisplaySnapshot`); None when nothing is shown."""
+        return self._host.snapshot()
+
+    def frame(self) -> FrameView | None:
+        """The pixel values on screen (see :class:`FrameView`); None when nothing is shown."""
+        return self._host.frame_view()
+
+    def overlay(self) -> Overlay:
+        """This plugin's drawing layer."""
+        if self._overlay is None:
+            self._overlay = Overlay(self._host, self._info)
+        return self._overlay
+
+    def pick_point(self, callback: Callable[[float, float], None], prompt: str) -> None:
+        """Wait for one left click on the image, then call ``callback(x, y)`` once.
+
+        ``prompt`` is shown over the image meanwhile. Dragging still pans, a
+        click beside the image is ignored and the click does not pin the
+        read-out. Esc, :meth:`cancel_pick`, another pick request or closing the
+        image ends the wait without a call.
+        """
+        self._host.pick_point(self._info, callback, prompt)
+
+    def is_picking(self) -> bool:
+        """True while this plugin waits for a click."""
+        return self._host.is_picking(self._info)
+
+    def cancel_pick(self) -> None:
+        self._host.cancel_pick(self._info)
+
+    # ------------------------------------------- experimental (0.2.0)
+    def hud(self) -> Hud:
+        """This plugin's information panel (experimental extension of API 1, see :class:`Hud`)."""
+        if self._hud is None:
+            self._hud = Hud(self._host, self._info)
+        return self._hud
+
+    def on_frame_changed(self, callback: Callable[[], None]) -> None:
+        """Call ``callback()`` after another image, HDU or cube plane is shown, or the image is closed.
+
+        Experimental extension of API 1. Not called when only display settings
+        (stretch, range, contrast) change. By then overlays of the previous
+        image are gone and :meth:`frame` describes the new one (None when
+        nothing is shown). Exceptions count as the plugin's failures.
+        """
+        self._host.on_frame_changed(self._info, callback)
+
+    # ------------------------------------------------- between plugins
+    def provide(self, name: str, service: Any) -> None:
+        """Offer ``service`` (any object) to plugins that list this one in ``requires``."""
+        self._host.provide(self._info, name, service)
+
+    def service(self, name: str) -> Any:
+        """A service another plugin provided; LookupError when there is none."""
+        return self._host.service(name)
+
+    # ------------------------------------------------------------ other
+    def ask_save_path(self, caption: str, suggested: Path, file_filter: str) -> Path | None:
+        """Ask the user where to save; None when cancelled."""
+        return self._host.ask_save_path(caption, suggested, file_filter)
+
+    def toast(self, text: str) -> None:
+        """Show a short message over the image."""
+        self._host.toast(text)
+
+    def dialog_parent(self) -> QWidget:
+        """Parent for the plugin's own dialogs."""
+        return self._host.window
+
+    def setting(self, key: str, default=None):
+        """A value the plugin saved earlier (kept in the viewer's settings, per plugin)."""
+        return self._host.settings.value(self._settings_key(key), default)
+
+    def set_setting(self, key: str, value) -> None:
+        self._host.settings.setValue(self._settings_key(key), value)
+
+    def _settings_key(self, key: str) -> str:
+        return f"plugins/{self._info.id}/{key}"

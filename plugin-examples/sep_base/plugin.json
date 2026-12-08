@@ -1,0 +1,8 @@
+{
+  "id": "sep_base",
+  "name": "SEP 基础库",
+  "version": "1.0.0",
+  "api_version": 1,
+  "module": "sep_base",
+  "description": "只向其他插件提供 SEP（Source Extraction and Photometry），自身没有菜单项。SEP 以 LGPLv3+ 发布，见 licenses 文件夹。"
+}

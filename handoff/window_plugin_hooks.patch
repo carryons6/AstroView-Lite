@@ -1,0 +1,98 @@
+diff --git a/src/astroview_lite/window.py b/src/astroview_lite/window.py
+index 252faca..4440ebd 100644
+--- a/src/astroview_lite/window.py
++++ b/src/astroview_lite/window.py
+@@ -22,6 +22,7 @@ from .loader import (
+     FITS_SUFFIXES, Frame, format_world, is_supported, list_images, natural_key, raster_suffixes,
+ )
+ from .pipeline import FramePipeline, Result, file_stamp
++from .plugin_api import DisplaySnapshot
+ from .stretch import DEFAULT_BIAS, DEFAULT_CONTRAST, INTERVALS, STRETCHES, color_table
+ from .widgets import ElidedLabel, HelpOverlay, LimitsDialog
+ 
+@@ -86,6 +87,7 @@ class MainWindow(QMainWindow):
+         self._direction = 1  # direction of travel, for read-ahead
+         self._frame: Frame | None = None
+         self._limits: tuple[float, float] | None = None
++        self._shown_settings: DisplaySettings | None = None  # settings that rendered the image on screen
+         self._pending: dict | None = None  # request on its way
+         self._shown: dict | None = None  # request whose result (or error) is on screen
+         self._shown_stamp = None
+@@ -103,6 +105,7 @@ class MainWindow(QMainWindow):
+         self._follow_polls = 0
+         self._follow_loading: Path | None = None  # followed file being loaded (retried on error)
+         self._follow_retries = 0
++        self.plugin_actions: list[QAction] = []  # added by plugins; listed in the context menu and help
+ 
+         self.canvas = ImageCanvas(self)
+         self.setCentralWidget(self.canvas)
+@@ -386,6 +389,24 @@ class MainWindow(QMainWindow):
+     def frame(self) -> Frame | None:
+         return self._frame
+ 
++    def display_snapshot(self) -> DisplaySnapshot | None:
++        """The image on screen at full resolution, as displayed (experimental plugin API).
++
++        Describes what is visible now, not a request still on its way.
++        """
++        frame = self._frame
++        image = self.canvas.displayed_image()
++        if frame is None or image is None:
++            return None
++        if not frame.is_fits:
++            return DisplaySnapshot(image=image, path=frame.path, kind=frame.kind)
++        settings = self._shown_settings or self.display_settings()
++        return DisplaySnapshot(
++            image=image, path=frame.path, kind=frame.kind, hdu=frame.hdu_index, plane=frame.plane,
++            stretch=settings.stretch, interval=settings.interval, invert=settings.invert,
++            limits=self._limits, locked=settings.limits is not None,
++            contrast=self._contrast, bias=self._bias)
++
+     def _shown_path(self) -> Path | None:
+         return self._shown["path"] if self._shown else None
+ 
+@@ -454,7 +475,7 @@ class MainWindow(QMainWindow):
+     def _show_empty_folder(self, folder: Path) -> None:
+         self._index = -1
+         self._pending = self._shown = None
+-        self._frame, self._limits = None, None
++        self._frame, self._limits, self._shown_settings = None, None, None
+         self._busy_timer.stop()
+         self.canvas.set_busy(False)
+         self._set_pin(None, quiet=True)
+@@ -564,13 +585,14 @@ class MainWindow(QMainWindow):
+         self._shown = payload
+         self._shown_stamp = file_stamp(path)
+         if not isinstance(result, Result):
+-            self._frame, self._limits = None, None
++            self._frame, self._limits, self._shown_settings = None, None, None
+             self.canvas.set_message(f"无法打开 {path.name}\n\n{result}")
+             self._set_header("")
+             self._set_pin(None, quiet=True)
+         else:
+             frame = result.frame
+             self._frame, self._limits = frame, result.rendered.limits
++            self._shown_settings = result.settings
+             self.canvas.set_levels(result.rendered.levels, keep_view=payload["keep_view"],
+                                    smooth_magnify=not frame.is_fits)
+             if frame is not previous:
+@@ -837,7 +859,7 @@ class MainWindow(QMainWindow):
+              + [("固定读数", "单击图像（再单击或 Esc 解除）")]),
+             ("窗口", rows(self.act_fullscreen, self.act_help, self.act_escape)
+              + [("菜单", "右键单击")]),
+-        ]
++        ] + ([("插件", rows(*self.plugin_actions))] if self.plugin_actions else [])
+ 
+     def _escape(self) -> None:
+         if self.help_overlay.isVisible():
+@@ -891,6 +913,10 @@ class MainWindow(QMainWindow):
+         menu.addAction(self.act_lock)
+         menu.addAction(self.act_limits)
+         menu.addAction(self.act_reset_adjust)
++        if self.plugin_actions:
++            menu.addSeparator()
++            for action in self.plugin_actions:
++                menu.addAction(action)
+         menu.addSeparator()
+         menu.addAction(self.act_header)
+         menu.addAction(self.act_follow)

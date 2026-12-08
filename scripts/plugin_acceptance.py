@@ -1,0 +1,179 @@
+"""Acceptance check of the plugin pilot against the portable build (separate processes).
+
+  python scripts/plugin_acceptance.py --plugins-zip PATH [--exe PATH]
+
+1. Creates a temporary portable deployment from the supplied executable and its
+   _internal runtime. Installs the entire separate plugin ZIP in that
+   deployment and starts a normal instance; it claims the single-instance name.
+2. A normal launch with --new-window loads PNG export and all three SEP plugins.
+3. With the normal instance running, --safe-mode opens its own window, shows the
+   image and loads no plugin.
+4. A plain second launch still hands its file to the running instance.
+Windows are offscreen and the single-instance name is private to this run, so
+a viewer the user has open is not touched. Only the private deployment is
+removed afterwards. Prints a JSON report; exit code 0 when all pass.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import fields
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+import numpy as np
+from astropy.io import fits
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_EXE = ROOT / "artifacts" / "dist" / "AstroViewLite" / "AstroViewLite.exe"
+sys.path.insert(0, str(ROOT / "src"))
+from astroview_lite.plugin_import import install_package
+from astroview_lite.plugins import validate_install_manifest
+
+
+def run(exe: Path, args: list[str], env: dict, timeout: float = 90) -> tuple[int, float]:
+    start = time.monotonic()
+    completed = subprocess.run([str(exe), *args], cwd=exe.parent, env=env, timeout=timeout)
+    return completed.returncode, time.monotonic() - start
+
+
+def read(report: Path) -> dict | None:
+    return json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
+
+
+def verify_hud(exe, folder, env, evidence):
+    """Drive the released plugins through Qt; compare their measurements to the checkout."""
+    import sep
+    from astropy.wcs import WCS
+
+    image = folder / "hud-star.fits"
+    yy, xx = np.mgrid[:80, :96]
+    data = (np.random.default_rng(2026).normal(100., 2., xx.shape)
+            + 25 * np.exp(-((xx - 45.25)**2 + (yy - 36.75)**2) / 8.)).astype(np.float32)
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crval, wcs.wcs.crpix, wcs.wcs.cdelt = [130., 23.], [46., 38.], [-0.001, 0.001]
+    fits.writeto(image, data, header=wcs.to_header())
+    driver = folder / "acceptance-drivers" / "hud_acceptance"
+    driver.mkdir(parents=True)
+    (driver / "plugin.json").write_text(json.dumps(dict(id="hud_acceptance", api_version=1,
+        module="hud_input", requires=["sep_hud"])), encoding="utf-8")
+    shutil.copyfile(Path(__file__).with_name("hud_input_probe.py"), driver / "hud_input.py")
+    evidence.mkdir(parents=True, exist_ok=True)
+    report_file = folder / "hud-report.json"
+    code, _ = run(exe, ["--new-window", str(image)], dict(env,
+        ASTROVIEW_LITE_PLUGINS=str(driver.parent), ASTROVIEW_HUD_REPORT=str(report_file),
+        ASTROVIEW_HUD_EVIDENCE=str(evidence)))
+    record = read(report_file) or {}
+    if code != 0 or not record.get("ok"):
+        return {"ok": False, "exit": code, "probe": record}
+    path = ROOT / "plugin-examples/sep_centroid/sep_centroid.py"
+    spec = importlib.util.spec_from_file_location("hud_source_reference", path)
+    core = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(core)
+    expected_click = (47., 36.)
+    for label, threshold in (("default", 3.), ("edited", 2.)):
+        frozen = record[label]
+        np.testing.assert_allclose(frozen["click"], expected_click, atol=1e-8, rtol=0)
+        reference = core.measure(sep, data, *frozen["click"], {"detect_sigma": threshold}, wcs=wcs)
+        assert reference.ok and reference.elapsed_ms > 0 and frozen["elapsed_ms"] > 0
+        # Compare every deterministic field, including aperture flux/error, WCS and the parameter snapshot.
+        for field in fields(reference):
+            name, value = field.name, getattr(reference, field.name)
+            if name == "elapsed_ms":
+                continue
+            if name == "params":
+                value = dict(value)
+            elif isinstance(value, tuple):
+                value = list(value)
+            if frozen[name] != value:
+                raise AssertionError(f"{label}.{name}: frozen={frozen[name]!r}, source={value!r}")
+    return {"ok": True, "matchesSource": True, "probe": record}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", type=Path, default=DEFAULT_EXE)
+    parser.add_argument("--plugins-zip", type=Path, required=True,
+                        help="Standalone plugin ZIP produced by scripts/build_plugins.ps1")
+    parser.add_argument("--evidence", type=Path, help="Keep the frozen HUD/panel screenshots in this folder")
+    args = parser.parse_args()
+    original_exe = args.exe.resolve()
+    plugins_zip = args.plugins_zip.resolve()
+    source = original_exe.parent
+    result: dict = {"exe": str(original_exe), "pluginsZip": str(plugins_zip)}
+    primary = None
+    with tempfile.TemporaryDirectory(prefix="av-") as folder:
+        folder = Path(folder)
+        app_dir = folder / "portable"
+        app_dir.mkdir()
+        exe = app_dir / original_exe.name
+        shutil.copy2(original_exe, exe)
+        shutil.copytree(source / "_internal", app_dir / "_internal")
+        install_package(plugins_zip, app_dir / "plugins", validate_install_manifest, {})
+        name = f"AstroViewLiteAcceptance-{uuid.uuid4().hex}"
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", ASTROVIEW_LITE_INSTANCE=name,
+                   TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder))
+        env.pop("ASTROVIEW_LITE_PLUGINS", None)
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
+        if os.name == "nt":
+            system_root = Path(os.environ["SystemRoot"])
+            env["PATH"] = os.pathsep.join(map(str, (system_root / "System32", system_root)))
+        lock = folder / f"{name}.lock"
+        image = folder / "frame.fits"
+        fits.PrimaryHDU(np.array([[0, 1], [2, 3]], dtype=np.float32)).writeto(image)
+        try:
+            primary = subprocess.Popen([str(exe)], cwd=app_dir, env=env)
+            result["primaryPid"] = primary.pid
+            deadline = time.monotonic() + 30
+            while not lock.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(1.0)  # the server listens right after taking the lock
+            result["primaryStarted"] = lock.exists() and primary.poll() is None
+
+            report = folder / "normal.json"
+            code, seconds = run(exe, ["--new-window", "--report-shown", str(report), str(image)], env)
+            shown = read(report) or {}
+            expected_plugins = {"png_export", "sep_base", "sep_centroid", "sep_hud"}
+            expected_actions = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…"}
+            result["normalLoadsPlugin"] = (code == 0 and shown.get("ok") is True
+                                           and set(shown.get("plugins", [])) == expected_plugins
+                                           and Path(shown.get("path") or "") == image
+                                           and expected_actions.issubset(shown.get("pluginActions", [])))
+            result["normal"] = {"exit": code, "seconds": round(seconds, 2), "report": shown}
+
+            report = folder / "safe.json"
+            code, seconds = run(exe, ["--safe-mode", "--report-shown", str(report), str(image)], env)
+            shown = read(report) or {}
+            result["safeModeOwnWindow"] = (code == 0 and shown.get("ok") is True and shown.get("safeMode") is True
+                                           and primary.poll() is None and isinstance(shown.get("pid"), int)
+                                           and shown["pid"] != primary.pid
+                                           and Path(shown.get("path") or "") == image
+                                           and shown.get("plugins") == [] and shown.get("pluginActions") == [])
+            result["safe"] = {"exit": code, "seconds": round(seconds, 2), "report": shown}
+
+            report = folder / "forwarded.json"
+            code, seconds = run(exe, ["--report-shown", str(report), str(image)], env, timeout=30)
+            result["secondLaunchForwarded"] = code == 0 and not report.exists() and primary.poll() is None
+            result["forwarded"] = {"exit": code, "seconds": round(seconds, 2), "reportWritten": report.exists()}
+            result["hudMeasurement"] = verify_hud(exe, folder, env, (args.evidence or (folder/"screens")).resolve())
+        finally:
+            if primary is not None and primary.poll() is None:
+                primary.terminate()
+                primary.wait(10)
+    checks = ["primaryStarted", "normalLoadsPlugin", "safeModeOwnWindow", "secondLaunchForwarded"]
+    result["ok"] = all(result.get(k) for k in checks) and result["hudMeasurement"]["ok"]
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

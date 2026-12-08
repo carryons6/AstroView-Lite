@@ -1,0 +1,3206 @@
+diff --git a/README.md b/README.md
+index 91b2024..7e80b8f 100644
+--- a/README.md
++++ b/README.md
+@@ -97,9 +97,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
+ - 源码运行：放进本目录下的 `plugins` 文件夹；也可用环境变量 `ASTROVIEW_LITE_PLUGINS` 指定其他文件夹（多个用 `;` 分隔）。
+ - 安全模式：`--safe-mode`（便携版可双击 `安全模式启动.bat`）不加载任何插件，并总是新开一个窗口。插件出错导致无法正常使用时用它启动。
+ 
+-示例插件 `png_export`（导出显示图像）：右键菜单“导出显示图像…”或 `Ctrl+E`，把屏幕上的图像按当前拉伸、显示范围、反色、对比度和亮度导出为全分辨率 PNG，方向与屏幕一致，不含光标、标记等叠加。
++示例插件：
+ 
+-插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。便携版中插件只能使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
++- `png_export`（导出显示图像）：右键菜单“导出显示图像…”或 `Ctrl+E`，把屏幕上的图像按当前拉伸、显示范围、反色、对比度和亮度导出为全分辨率 PNG，方向与屏幕一致，不含光标、标记等叠加。
++- `sep_base`（SEP 基础库）：自身没有菜单项，只把 [SEP](https://github.com/sep-developers/sep)（Source Extraction and Photometry）提供给其他插件。便携版在它的 `vendor` 文件夹里自带 SEP 编译模块；SEP 以 LGPLv3+ 发布，许可证与说明见其 `licenses` 文件夹。
++- `sep_centroid`（SEP 质心，需要 `sep_base`）：按 `Q` 后单击目标，用 SEP 的窗口质心（`sep.winpos`）重新定位，并在目标上画绿色圆圈，半径为 3 倍半光半径（约 1.5 FWHM）；再按 `Q` 或 `Esc` 取消。右键菜单“清除质心标记”删除圆圈。只适用于 FITS 图像。
++
++插件的快捷键可以在右键菜单“插件快捷键…”中更改或清除，下次启动仍然有效。
++
++插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。便携版中插件可以使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块，其他库须由插件自带，编译模块须与程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。插件可在 `plugin.json` 的 `requires` 中列出它依赖的插件，依赖缺失或加载失败时它也不加载。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
+ 
+ ## 测试与打包
+ 
+diff --git "a/SEP\346\217\222\344\273\266\344\272\244\344\273\230\350\257\264\346\230\216.md" "b/SEP\346\217\222\344\273\266\344\272\244\344\273\230\350\257\264\346\230\216.md"
+new file mode 100644
+index 0000000..b1f889b
+--- /dev/null
++++ "b/SEP\346\217\222\344\273\266\344\272\244\344\273\230\350\257\264\346\230\216.md"
+@@ -0,0 +1,104 @@
++# 交付说明 · SEP 基础插件与质心示例插件
++
++**交付方：Opus5.5 · 2026-12-07**  
++**任务依据：**用户要求把 SEP 集成为一个 base 插件（自身不提供功能，只供其他插件使用），并以“按键后单击目标、用 `sep.winpos` 重新计算质心、画自适应绿色圆圈”为示例插件。插件接口仍为实验版本（API 1）。
++
++用户确认的六项决定：
++
++| # | 决定 | 实现 |
++| --- | --- | --- |
++| 1 | 单次取点 | 按一次 Q → 单击一次 → 测量后自动退出；等待中再按 Q 取消 |
++| 2 | 默认 Q，用户可改 | 右键菜单“插件快捷键…”统一修改所有插件快捷键，保存在设置中，重启仍有效 |
++| 3 | 圈半径 3 × r50（约 1.5 FWHM），最小 3 像素 | `max(3, 3 * r50)` |
++| 4 | 只画圈 | 成功时不弹任何提示；附近没有目标时提示“此处未找到目标” |
++| 5 | `window.py` 的 Esc 挂接交给 Gemini | 见第六节与《交接说明_致Gemini_取点模式Esc.md》 |
++| 6 | 随插件附带 SEP 的 LGPL 许可证 | `sep_base/licenses/`（LGPL、GPLv3、BSD、MIT 全文与说明） |
++
++## 一、基线
++
++以 2026-12-07 的共享工作区为基线（含各方未提交改动），复制到独立 worktree，暂存为基线树 `4b821c7`；基线上 133 项单测全部通过。交付前再次核对：本交付涉及的共享文件在共享工作区中自基线以来未被他人改动（忽略行尾差异逐字相同）。
++
++## 二、文件
++
++| 文件 | 类型 | 主要内容 |
++| --- | --- | --- |
++| `plugin-examples/sep_base/` | 新增 | `plugin.json`、`sep_base.py`：优先用已导入的 `sep`，其次加载插件自带的 `vendor/sep.cp312-win_amd64.pyd`，最后用环境中安装的 `sep`；找不到或版本不匹配时给出中文原因；`context.provide("sep", sep)`，无菜单项 |
++| `plugin-examples/sep_base/licenses/` | 新增 | `NOTICE.txt`（来源、版本、许可证构成、如何替换 SEP）、`LGPL_LICENSE.txt`、`GPL-3.0.txt`、`BSD_LICENSE.txt`、`MIT_LICENSE.txt`、`AUTHORS.md` |
++| `plugin-examples/sep_centroid/` | 新增 | `plugin.json`（`requires: ["sep_base"]`）、`sep_centroid.py`：动作“测量质心”（默认 Q）与“清除质心标记”；`measure()` 算法见第四节 |
++| `src/astroview_lite/plugin_api.py` | 修改 | 新增 `FrameView`（只读像素）、`Overlay`（插件自己的绘图层）、`PluginContext.frame()`、`overlay()`、`pick_point()`、`is_picking()`、`cancel_pick()`、`provide()`、`service()`；`add_action()` 新增 `name` 参数；文档写明坐标约定与编译模块要求 |
++| `src/astroview_lite/plugins.py` | 修改 | 清单 `requires`；按依赖拓扑顺序加载，循环依赖、缺失依赖、依赖加载失败均使依赖方失败且给出原因；服务表（一个服务名只属于一个插件，失败插件的服务被撤回）；只读帧视图；取点与坐标换算；绘图层（换图、换 HDU、换平面时清除，改显示参数时保留）；快捷键覆盖与冲突检查；“插件快捷键…”动作 |
++| `src/astroview_lite/plugin_dialogs.py` | 新增 | “插件快捷键”对话框：每个插件动作一行（按键框、清除、默认）；确定时整体应用，允许两个动作互换按键，任何一项冲突则全部回滚（含设置） |
++| `src/astroview_lite/canvas.py` | 修改 | `OverlayCircle`；`set_overlay()` / `overlay()`；取点模式 `begin_pick()` / `cancel_pick()` / `is_picking()` / `pick_prompt()`，信号 `picked`、`pickCancelled`；取点提示画在左上角（加载提示之下）；圆圈用屏幕像素线宽，缩小时最小显示半径 3 像素 |
++| `src/astroview_lite/app.py` | 修改 | 冻结冒烟测试新增 `smoke_test_sep()`：从 `plugin-examples` 加载两个插件，**便携版要求 SEP 来自 `vendor`**，模拟按 Q 和单击合成星，检查圆心与半径 |
++| `scripts/build_windows.ps1` | 修改 | 把构建环境的 `sep.cp312-win_amd64.pyd` 复制到便携目录 `plugin-examples\sep_base\vendor`；主程序仍 `--exclude-module sep` |
++| `scripts/portable/plugins/README.txt`、`README.md` | 修改 | 两个新示例、“插件快捷键…”、`requires`、插件自带编译模块的要求 |
++| `tests/test_plugins.py` | 修改 | 新增依赖与服务、只读帧、FITS/普通图取点坐标、绘图层位置（截图验证绿色像素）与生命周期、快捷键覆盖/冲突/重启保持、对话框互换与回滚、画布取点（单击、拖动、图外单击、双击、取消）等共 17 项 |
++| `tests/test_sep_plugins.py` | 新增 | 合成星质心精度、半径随星像变化、大星换大切片、NaN、大端/整型/无噪声数据、边缘星、无目标、点击离星太远；窗口中按 Q→单击→画圈全流程、空白天区、取消、清除、普通图拒绝；缺少 SEP 时两个插件均不加载而 `png_export` 照常 |
++| `tests/test_png_export.py` | 修改 | 示例文件夹现有三个插件，断言改为只看 `png_export` |
++| `交接说明_致Gemini_取点模式Esc.md`、`handoff/window_pick_escape.patch` | 新增 | 交给 Gemini 的 `window.py` 挂接 |
++
++## 三、插件之间如何依赖
++
++```json
++{ "id": "sep_centroid", "api_version": 1, "module": "sep_centroid", "requires": ["sep_base"] }
++```
++
++```python
++def register(context):
++    sep = context.service("sep")   # sep_base 提供的 sep 模块
++```
++
++- 宿主先加载 `requires` 中的插件。`sep_base` 失败（例如没有 SEP）时，`sep_centroid` 标记为“依赖插件 sep_base 未能加载：……”，不执行其代码；主程序和其他插件不受影响。
++- 以后其他用到 SEP 的插件（测光、源表等）只需同样写 `requires` 并取服务，SEP 只随 `sep_base` 带一份。
++
++## 四、质心算法（`sep_centroid.measure`）
++
++单击位置只用来指明“哪一个源”，实际位置由 SEP 计算：
++
++1. 以单击点为中心取 33×33 的切片（数据转为本机字节序 float64，非有限值作掩膜）。
++2. 切片内单网格背景 `sep.Background(bw=bh=切片大小, fw=fh=1)`，扣除背景。
++3. `sep.extract(阈值 3σ, minarea=3)`，取离单击点最近的源；距离超过 `max(8, 4a)` 像素视为“此处未找到目标”。
++4. `sep.flux_radius(..., 0.5)` 得半光半径 r50。
++5. `sep.winpos(sig = 2/2.35 × r50)` 得窗口质心（即 SExtractor 的 XWIN/YWIN）；不收敛时退回检测质心。
++6. 若 3×r50+3 超出切片，或源占切片面积超过 1/4（背景估计不可靠），改用 97×97 切片重算。
++7. 圆心为窗口质心，半径 `max(3, 3 × r50)`，颜色 `#33dd55`，线宽 2 屏幕像素。
++
++坐标约定（写在 `plugin_api` 文档中）：插件坐标与 NumPy/SEP 一致，零起点、像素中心为整数；FITS 第 0 行即 FITS y=1（画在底部）。宿主负责与画布坐标互换，插件不需要关心翻转。
++
++实测精度（高斯星，噪声 σ=2、背景 100、总流量 5000，单击偏离真值 (2, −1.5) 像素，每种 20 次）：
++
++| 星像 σ | 最大位置误差 | r50 实测 / 理论 |
++| --- | --- | --- |
++| 1.2 px | 0.007 px | 1.457 / 1.413 |
++| 2.5 px | 0.033 px | 2.942 / 2.944 |
++| 4.0 px | 0.084 px（信噪比较低） | 4.738 / 4.710 |
++| 9.0 px（亮星，自动换大切片） | 0.004 px | 10.56 / 10.60 |
++
++单测把 σ=1.2、2.5 的误差上限定为 0.05 像素；星像被图像边缘截掉一半时误差约 0.2 像素（单测上限 0.5）。
++
++## 五、许可证与分发
++
++- SEP 1.4.1 整体以 LGPLv3+ 发布（由 SExtractor 派生部分 LGPLv3+，`overlap.h` 为 BSD 3-Clause，Python 封装为 MIT）。四份许可证全文与 `AUTHORS.md` 放在 `sep_base/licenses/`；`NOTICE.txt` 写明版本、上游源代码地址（标签 v1.4.1）、所用二进制来源（conda-forge `sep-1.4.1-py312h196c9fc_3`，未修改），以及用户如何用自己编译的 SEP 替换 `vendor` 中的文件。
++- SEP 是独立的动态模块，不链接进主程序，主程序构建仍排除 `sep`；删除 `sep_base` 文件夹即可完全去掉 SEP。
++- 这是按 LGPL 的常见做法整理的，不构成法律意见；正式对外发布前如需确认，请找了解开源许可证的人复核。
++
++## 六、交给 Gemini
++
++用户决定 Esc 挂接由 Gemini 负责：在 `window.py` 的 `_escape()` 中，帮助层之后、退出全屏之前加一个分支 `elif self.canvas.cancel_pick(): pass`，并附一项测试。补丁 `handoff/window_pick_escape.patch` 已对共享工作区 `git apply --check` 通过；需在本交付合入之后应用。详见《交接说明_致Gemini_取点模式Esc.md》。
++
++合入之前：取点等待可以再按 Q 取消；按 Esc 仍按原逻辑退出全屏或解除固定，不会取消取点。
++
++## 七、验证
++
++- 单测：`python -m unittest discover -s tests` 共 158 项全部通过（基线 133 项，新增 25 项）。
++- 源码冒烟测试 `--smoke-test`：`sepLoaded`、`sepCentroid` 通过（使用环境中安装的 SEP）。
++- 便携版构建 `scripts/build_windows.ps1`：测试 → PyInstaller → 把 SEP 放入 `vendor` → 冻结冒烟测试全部通过；报告中 `sepFile` 指向 `plugin-examples\sep_base\vendor\sep.cp312-win_amd64.pyd`，`_internal` 中没有 SEP；合成星圆心偏差 < 0.01 像素，半径 7.11（理论 3×1.1774×2 = 7.06）。
++- 另在 worktree 中临时应用 Gemini 的补丁验证：新测试通过；去掉 `window.py` 改动后该测试失败。
++
++## 八、已知限制
++
++- 绘图层目前只有圆；换图、换 HDU 或换平面时清除，重新打开同一文件同一平面时保留。
++- 质心测量只对 FITS 生效；普通图像提示“质心测量只适用于 FITS 图像”。
++- 拥挤天区中，最近的检测源可能是相邻星或混合体；SEP 默认去混合参数，未提供界面调节。
++- `vendor` 中的 SEP 只匹配 CPython 3.12、64 位 Windows、NumPy 2；构建环境换 Python 版本时构建脚本会报错停止。
++- 插件快捷键只支持单个按键组合（不支持多键序列）。
+diff --git a/handoff/window_pick_escape.patch b/handoff/window_pick_escape.patch
+new file mode 100644
+index 0000000..7e61e01
+--- /dev/null
++++ b/handoff/window_pick_escape.patch
+@@ -0,0 +1,38 @@
++diff --git a/src/astroview_lite/window.py b/src/astroview_lite/window.py
++index 5337983..c5d547a 100644
++--- a/src/astroview_lite/window.py
+++++ b/src/astroview_lite/window.py
++@@ -1014,6 +1014,8 @@ class MainWindow(QMainWindow):
++     def _escape(self) -> None:
++         if self.help_overlay.isVisible():
++             self.help_overlay.hide()
+++        elif self.canvas.cancel_pick():
+++            pass  # a plugin was waiting for a click on the image (e.g. SEP 质心)
++         elif self.isFullScreen():
++             self._set_fullscreen(False)
++         elif self._pin is not None:
++diff --git a/tests/test_window.py b/tests/test_window.py
++index 2261dc3..275b1d9 100644
++--- a/tests/test_window.py
+++++ b/tests/test_window.py
++@@ -44,6 +44,20 @@ class WindowTests(unittest.TestCase):
++         fits.PrimaryHDU(data, fits.Header(header)).writeto(path)
++         return path
++ 
+++    def test_escape_ends_a_plugin_pick_first(self):
+++        self.open(self.fits_file("pick.fits", np.zeros((4, 6), np.float32)))
+++        cancelled = []
+++        self.window.canvas.pickCancelled.connect(lambda: cancelled.append(True))
+++        self.window._set_pin(QPointF(1.5, 1.5))
+++        self.window.canvas.begin_pick("单击目标")
+++        self.window.act_escape.trigger()
+++        self.assertFalse(self.window.canvas.is_picking())
+++        self.assertEqual(cancelled, [True])
+++        self.assertIsNotNone(self.window._pin)  # one Esc, one thing undone
+++        self.window.act_escape.trigger()
+++        self.assertIsNone(self.window._pin)
+++        self.assertEqual(cancelled, [True])
+++
++     def test_browse_folder(self):
++         for i in (10, 2, 1):
++             self.fits_file(f"img{i}.fits", np.full((4, 6), float(i), dtype=np.float32))
+diff --git a/plugin-examples/sep_base/licenses/AUTHORS.md b/plugin-examples/sep_base/licenses/AUTHORS.md
+new file mode 100644
+index 0000000..7063849
+--- /dev/null
++++ b/plugin-examples/sep_base/licenses/AUTHORS.md
+@@ -0,0 +1,12 @@
++* Emmanuel Bertin (bertin@iap.fr) : original SExtractor code
++* Kyle Barbary (@kbarbary) : Conversion of SExtractor code to library
++* Kyle Boone (@kboone) : Bugfix, matched filter
++* Thomas Robitaille (@astrofrog) : Exact aperture overlap code
++* Matt Craig (@mwcraig) : Windows & OS X support
++* Curtis McCully (@cmccully): Parameter uncertainties
++* Evert Rol (@evertrol): setup.py fixes
++* Joe Lyman (@lyalpha): Make deblending limit settable
++* Michael Wuertenberger (@mworion): PyPI wheels
++* Ingvar Stepanyan (@rreverser): Build system, public API and thread safety fixes.
++* Gabe Brammer (@gbrammer): Fix memory addressing with large arrays.
++* Peter Watson (@PJ-Watson): Add extraction from existing segmentation map.
+diff --git a/plugin-examples/sep_base/licenses/BSD_LICENSE.txt b/plugin-examples/sep_base/licenses/BSD_LICENSE.txt
+new file mode 100644
+index 0000000..64a1cbf
+--- /dev/null
++++ b/plugin-examples/sep_base/licenses/BSD_LICENSE.txt
+@@ -0,0 +1,25 @@
++Copyright (c) 2011-14, photutils developers
++All rights reserved.
++
++Redistribution and use in source and binary forms, with or without modification,
++are permitted provided that the following conditions are met:
++
++* Redistributions of source code must retain the above copyright notice, this
++  list of conditions and the following disclaimer.
++* Redistributions in binary form must reproduce the above copyright notice, this
++  list of conditions and the following disclaimer in the documentation and/or
++  other materials provided with the distribution.
++* Neither the name of the Astropy Team nor the names of its contributors may be
++  used to endorse or promote products derived from this software without
++  specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
++ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
++ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
++SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+diff --git a/plugin-examples/sep_base/licenses/GPL-3.0.txt b/plugin-examples/sep_base/licenses/GPL-3.0.txt
+new file mode 100644
+index 0000000..94a9ed0
+--- /dev/null
++++ b/plugin-examples/sep_base/licenses/GPL-3.0.txt
+@@ -0,0 +1,674 @@
++                    GNU GENERAL PUBLIC LICENSE
++                       Version 3, 29 June 2007
++
++ Copyright (C) 2007 Free Software Foundation, Inc. <http://fsf.org/>
++ Everyone is permitted to copy and distribute verbatim copies
++ of this license document, but changing it is not allowed.
++
++                            Preamble
++
++  The GNU General Public License is a free, copyleft license for
++software and other kinds of works.
++
++  The licenses for most software and other practical works are designed
++to take away your freedom to share and change the works.  By contrast,
++the GNU General Public License is intended to guarantee your freedom to
++share and change all versions of a program--to make sure it remains free
++software for all its users.  We, the Free Software Foundation, use the
++GNU General Public License for most of our software; it applies also to
++any other work released this way by its authors.  You can apply it to
++your programs, too.
++
++  When we speak of free software, we are referring to freedom, not
++price.  Our General Public Licenses are designed to make sure that you
++have the freedom to distribute copies of free software (and charge for
++them if you wish), that you receive source code or can get it if you
++want it, that you can change the software or use pieces of it in new
++free programs, and that you know you can do these things.
++
++  To protect your rights, we need to prevent others from denying you
++these rights or asking you to surrender the rights.  Therefore, you have
++certain responsibilities if you distribute copies of the software, or if
++you modify it: responsibilities to respect the freedom of others.
++
++  For example, if you distribute copies of such a program, whether
++gratis or for a fee, you must pass on to the recipients the same
++freedoms that you received.  You must make sure that they, too, receive
++or can get the source code.  And you must show them these terms so they
++know their rights.
++
++  Developers that use the GNU GPL protect your rights with two steps:
++(1) assert copyright on the software, and (2) offer you this License
++giving you legal permission to copy, distribute and/or modify it.
++
++  For the developers' and authors' protection, the GPL clearly explains
++that there is no warranty for this free software.  For both users' and
++authors' sake, the GPL requires that modified versions be marked as
++changed, so that their problems will not be attributed erroneously to
++authors of previous versions.
++
++  Some devices are designed to deny users access to install or run
++modified versions of the software inside them, although the manufacturer
++can do so.  This is fundamentally incompatible with the aim of
++protecting users' freedom to change the software.  The systematic
++pattern of such abuse occurs in the area of products for individuals to
++use, which is precisely where it is most unacceptable.  Therefore, we
++have designed this version of the GPL to prohibit the practice for those
++products.  If such problems arise substantially in other domains, we
++stand ready to extend this provision to those domains in future versions
++of the GPL, as needed to protect the freedom of users.
++
++  Finally, every program is threatened constantly by software patents.
++States should not allow patents to restrict development and use of
++software on general-purpose computers, but in those that do, we wish to
++avoid the special danger that patents applied to a free program could
++make it effectively proprietary.  To prevent this, the GPL assures that
++patents cannot be used to render the program non-free.
++
++  The precise terms and conditions for copying, distribution and
++modification follow.
++
++                       TERMS AND CONDITIONS
++
++  0. Definitions.
++
++  "This License" refers to version 3 of the GNU General Public License.
++
++  "Copyright" also means copyright-like laws that apply to other kinds of
++works, such as semiconductor masks.
++
++  "The Program" refers to any copyrightable work licensed under this
++License.  Each licensee is addressed as "you".  "Licensees" and
++"recipients" may be individuals or organizations.
++
++  To "modify" a work means to copy from or adapt all or part of the work
++in a fashion requiring copyright permission, other than the making of an
++exact copy.  The resulting work is called a "modified version" of the
++earlier work or a work "based on" the earlier work.
++
++  A "covered work" means either the unmodified Program or a work based
++on the Program.
++
++  To "propagate" a work means to do anything with it that, without
++permission, would make you directly or secondarily liable for
++infringement under applicable copyright law, except executing it on a
++computer or modifying a private copy.  Propagation includes copying,
++distribution (with or without modification), making available to the
++public, and in some countries other activities as well.
++
++  To "convey" a work means any kind of propagation that enables other
++parties to make or receive copies.  Mere interaction with a user through
++a computer network, with no transfer of a copy, is not conveying.
++
++  An interactive user interface displays "Appropriate Legal Notices"
++to the extent that it includes a convenient and prominently visible
++feature that (1) displays an appropriate copyright notice, and (2)
++tells the user that there is no warranty for the work (except to the
++extent that warranties are provided), that licensees may convey the
++work under this License, and how to view a copy of this License.  If
++the interface presents a list of user commands or options, such as a
++menu, a prominent item in the list meets this criterion.
++
++  1. Source Code.
++
++  The "source code" for a work means the preferred form of the work
++for making modifications to it.  "Object code" means any non-source
++form of a work.
++
++  A "Standard Interface" means an interface that either is an official
++standard defined by a recognized standards body, or, in the case of
++interfaces specified for a particular programming language, one that
++is widely used among developers working in that language.
++
++  The "System Libraries" of an executable work include anything, other
++than the work as a whole, that (a) is included in the normal form of
++packaging a Major Component, but which is not part of that Major
++Component, and (b) serves only to enable use of the work with that
++Major Component, or to implement a Standard Interface for which an
++implementation is available to the public in source code form.  A
++"Major Component", in this context, means a major essential component
++(kernel, window system, and so on) of the specific operating system
++(if any) on which the executable work runs, or a compiler used to
++produce the work, or an object code interpreter used to run it.
++
++  The "Corresponding Source" for a work in object code form means all
++the source code needed to generate, install, and (for an executable
++work) run the object code and to modify the work, including scripts to
++control those activities.  However, it does not include the work's
++System Libraries, or general-purpose tools or generally available free
++programs which are used unmodified in performing those activities but
++which are not part of the work.  For example, Corresponding Source
++includes interface definition files associated with source files for
++the work, and the source code for shared libraries and dynamically
++linked subprograms that the work is specifically designed to require,
++such as by intimate data communication or control flow between those
++subprograms and other parts of the work.
++
++  The Corresponding Source need not include anything that users
++can regenerate automatically from other parts of the Corresponding
++Source.
++
++  The Corresponding Source for a work in source code form is that
++same work.
++
++  2. Basic Permissions.
++
++  All rights granted under this License are granted for the term of
++copyright on the Program, and are irrevocable provided the stated
++conditions are met.  This License explicitly affirms your unlimited
++permission to run the unmodified Program.  The output from running a
++covered work is covered by this License only if the output, given its
++content, constitutes a covered work.  This License acknowledges your
++rights of fair use or other equivalent, as provided by copyright law.
++
++  You may make, run and propagate covered works that you do not
++convey, without conditions so long as your license otherwise remains
++in force.  You may convey covered works to others for the sole purpose
++of having them make modifications exclusively for you, or provide you
++with facilities for running those works, provided that you comply with
++the terms of this License in conveying all material for which you do
++not control copyright.  Those thus making or running the covered works
++for you must do so exclusively on your behalf, under your direction
++and control, on terms that prohibit them from making any copies of
++your copyrighted material outside their relationship with you.
++
++  Conveying under any other circumstances is permitted solely under
++the conditions stated below.  Sublicensing is not allowed; section 10
++makes it unnecessary.
++
++  3. Protecting Users' Legal Rights From Anti-Circumvention Law.
++
++  No covered work shall be deemed part of an effective technological
++measure under any applicable law fulfilling obligations under article
++11 of the WIPO copyright treaty adopted on 20 December 1996, or
++similar laws prohibiting or restricting circumvention of such
++measures.
++
++  When you convey a covered work, you waive any legal power to forbid
++circumvention of technological measures to the extent such circumvention
++is effected by exercising rights under this License with respect to
++the covered work, and you disclaim any intention to limit operation or
++modification of the work as a means of enforcing, against the work's
++users, your or third parties' legal rights to forbid circumvention of
++technological measures.
++
++  4. Conveying Verbatim Copies.
++
++  You may convey verbatim copies of the Program's source code as you
++receive it, in any medium, provided that you conspicuously and
++appropriately publish on each copy an appropriate copyright notice;
++keep intact all notices stating that this License and any
++non-permissive terms added in accord with section 7 apply to the code;
++keep intact all notices of the absence of any warranty; and give all
++recipients a copy of this License along with the Program.
++
++  You may charge any price or no price for each copy that you convey,
++and you may offer support or warranty protection for a fee.
++
++  5. Conveying Modified Source Versions.
++
++  You may convey a work based on the Program, or the modifications to
++produce it from the Program, in the form of source code under the
++terms of section 4, provided that you also meet all of these conditions:
++
++    a) The work must carry prominent notices stating that you modified
++    it, and giving a relevant date.
++
++    b) The work must carry prominent notices stating that it is
++    released under this License and any conditions added under section
++    7.  This requirement modifies the requirement in section 4 to
++    "keep intact all notices".
++
++    c) You must license the entire work, as a whole, under this
++    License to anyone who comes into possession of a copy.  This
++    License will therefore apply, along with any applicable section 7
++    additional terms, to the whole of the work, and all its parts,
++    regardless of how they are packaged.  This License gives no
++    permission to license the work in any other way, but it does not
++    invalidate such permission if you have separately received it.
++
++    d) If the work has interactive user interfaces, each must display
++    Appropriate Legal Notices; however, if the Program has interactive
++    interfaces that do not display Appropriate Legal Notices, your
++    work need not make them do so.
++
++  A compilation of a covered work with other separate and independent
++works, which are not by their nature extensions of the covered work,
++and which are not combined with it such as to form a larger program,
++in or on a volume of a storage or distribution medium, is called an
++"aggregate" if the compilation and its resulting copyright are not
++used to limit the access or legal rights of the compilation's users
++beyond what the individual works permit.  Inclusion of a covered work
++in an aggregate does not cause this License to apply to the other
++parts of the aggregate.
++
++  6. Conveying Non-Source Forms.
++
++  You may convey a covered work in object code form under the terms
++of sections 4 and 5, provided that you also convey the
++machine-readable Corresponding Source under the terms of this License,
++in one of these ways:
++
++    a) Convey the object code in, or embodied in, a physical product
++    (including a physical distribution medium), accompanied by the
++    Corresponding Source fixed on a durable physical medium
++    customarily used for software interchange.
++
++    b) Convey the object code in, or embodied in, a physical product
++    (including a physical distribution medium), accompanied by a
++    written offer, valid for at least three years and valid for as
++    long as you offer spare parts or customer support for that product
++    model, to give anyone who possesses the object code either (1) a
++    copy of the Corresponding Source for all the software in the
++    product that is covered by this License, on a durable physical
++    medium customarily used for software interchange, for a price no
++    more than your reasonable cost of physically performing this
++    conveying of source, or (2) access to copy the
++    Corresponding Source from a network server at no charge.
++
++    c) Convey individual copies of the object code with a copy of the
++    written offer to provide the Corresponding Source.  This
++    alternative is allowed only occasionally and noncommercially, and
++    only if you received the object code with such an offer, in accord
++    with subsection 6b.
++
++    d) Convey the object code by offering access from a designated
++    place (gratis or for a charge), and offer equivalent access to the
++    Corresponding Source in the same way through the same place at no
++    further charge.  You need not require recipients to copy the
++    Corresponding Source along with the object code.  If the place to
++    copy the object code is a network server, the Corresponding Source
++    may be on a different server (operated by you or a third party)
++    that supports equivalent copying facilities, provided you maintain
++    clear directions next to the object code saying where to find the
++    Corresponding Source.  Regardless of what server hosts the
++    Corresponding Source, you remain obligated to ensure that it is
++    available for as long as needed to satisfy these requirements.
++
++    e) Convey the object code using peer-to-peer transmission, provided
++    you inform other peers where the object code and Corresponding
++    Source of the work are being offered to the general public at no
++    charge under subsection 6d.
++
++  A separable portion of the object code, whose source code is excluded
++from the Corresponding Source as a System Library, need not be
++included in conveying the object code work.
++
++  A "User Product" is either (1) a "consumer product", which means any
++tangible personal property which is normally used for personal, family,
++or household purposes, or (2) anything designed or sold for incorporation
++into a dwelling.  In determining whether a product is a consumer product,
++doubtful cases shall be resolved in favor of coverage.  For a particular
++product received by a particular user, "normally used" refers to a
++typical or common use of that class of product, regardless of the status
++of the particular user or of the way in which the particular user
++actually uses, or expects or is expected to use, the product.  A product
++is a consumer product regardless of whether the product has substantial
++commercial, industrial or non-consumer uses, unless such uses represent
++the only significant mode of use of the product.
++
++  "Installation Information" for a User Product means any methods,
++procedures, authorization keys, or other information required to install
++and execute modified versions of a covered work in that User Product from
++a modified version of its Corresponding Source.  The information must
++suffice to ensure that the continued functioning of the modified object
++code is in no case prevented or interfered with solely because
++modification has been made.
++
++  If you convey an object code work under this section in, or with, or
++specifically for use in, a User Product, and the conveying occurs as
++part of a transaction in which the right of possession and use of the
++User Product is transferred to the recipient in perpetuity or for a
++fixed term (regardless of how the transaction is characterized), the
++Corresponding Source conveyed under this section must be accompanied
++by the Installation Information.  But this requirement does not apply
++if neither you nor any third party retains the ability to install
++modified object code on the User Product (for example, the work has
++been installed in ROM).
++
++  The requirement to provide Installation Information does not include a
++requirement to continue to provide support service, warranty, or updates
++for a work that has been modified or installed by the recipient, or for
++the User Product in which it has been modified or installed.  Access to a
++network may be denied when the modification itself materially and
++adversely affects the operation of the network or violates the rules and
++protocols for communication across the network.
++
++  Corresponding Source conveyed, and Installation Information provided,
++in accord with this section must be in a format that is publicly
++documented (and with an implementation available to the public in
++source code form), and must require no special password or key for
++unpacking, reading or copying.
++
++  7. Additional Terms.
++
++  "Additional permissions" are terms that supplement the terms of this
++License by making exceptions from one or more of its conditions.
++Additional permissions that are applicable to the entire Program shall
++be treated as though they were included in this License, to the extent
++that they are valid under applicable law.  If additional permissions
++apply only to part of the Program, that part may be used separately
++under those permissions, but the entire Program remains governed by
++this License without regard to the additional permissions.
++
++  When you convey a copy of a covered work, you may at your option
++remove any additional permissions from that copy, or from any part of
++it.  (Additional permissions may be written to require their own
++removal in certain cases when you modify the work.)  You may place
++additional permissions on material, added by you to a covered work,
++for which you have or can give appropriate copyright permission.
++
++  Notwithstanding any other provision of this License, for material you
++add to a covered work, you may (if authorized by the copyright holders of
++that material) supplement the terms of this License with terms:
++
++    a) Disclaiming warranty or limiting liability differently from the
++    terms of sections 15 and 16 of this License; or
++
++    b) Requiring preservation of specified reasonable legal notices or
++    author attributions in that material or in the Appropriate Legal
++    Notices displayed by works containing it; or
++
++    c) Prohibiting misrepresentation of the origin of that material, or
++    requiring that modified versions of such material be marked in
++    reasonable ways as different from the original version; or
++
++    d) Limiting the use for publicity purposes of names of licensors or
++    authors of the material; or
++
++    e) Declining to grant rights under trademark law for use of some
++    trade names, trademarks, or service marks; or
++
++    f) Requiring indemnification of licensors and authors of that
++    material by anyone who conveys the material (or modified versions of
++    it) with contractual assumptions of liability to the recipient, for
++    any liability that these contractual assumptions directly impose on
++    those licensors and authors.
++
++  All other non-permissive additional terms are considered "further
++restrictions" within the meaning of section 10.  If the Program as you
++received it, or any part of it, contains a notice stating that it is
++governed by this License along with a term that is a further
++restriction, you may remove that term.  If a license document contains
++a further restriction but permits relicensing or conveying under this
++License, you may add to a covered work material governed by the terms
++of that license document, provided that the further restriction does
++not survive such relicensing or conveying.
++
++  If you add terms to a covered work in accord with this section, you
++must place, in the relevant source files, a statement of the
++additional terms that apply to those files, or a notice indicating
++where to find the applicable terms.
++
++  Additional terms, permissive or non-permissive, may be stated in the
++form of a separately written license, or stated as exceptions;
++the above requirements apply either way.
++
++  8. Termination.
++
++  You may not propagate or modify a covered work except as expressly
++provided under this License.  Any attempt otherwise to propagate or
++modify it is void, and will automatically terminate your rights under
++this License (including any patent licenses granted under the third
++paragraph of section 11).
++
++  However, if you cease all violation of this License, then your
++license from a particular copyright holder is reinstated (a)
++provisionally, unless and until the copyright holder explicitly and
++finally terminates your license, and (b) permanently, if the copyright
++holder fails to notify you of the violation by some reasonable means
++prior to 60 days after the cessation.
++
++  Moreover, your license from a particular copyright holder is
++reinstated permanently if the copyright holder notifies you of the
++violation by some reasonable means, this is the first time you have
++received notice of violation of this License (for any work) from that
++copyright holder, and you cure the violation prior to 30 days after
++your receipt of the notice.
++
++  Termination of your rights under this section does not terminate the
++licenses of parties who have received copies or rights from you under
++this License.  If your rights have been terminated and not permanently
++reinstated, you do not qualify to receive new licenses for the same
++material under section 10.
++
++  9. Acceptance Not Required for Having Copies.
++
++  You are not required to accept this License in order to receive or
++run a copy of the Program.  Ancillary propagation of a covered work
++occurring solely as a consequence of using peer-to-peer transmission
++to receive a copy likewise does not require acceptance.  However,
++nothing other than this License grants you permission to propagate or
++modify any covered work.  These actions infringe copyright if you do
++not accept this License.  Therefore, by modifying or propagating a
++covered work, you indicate your acceptance of this License to do so.
++
++  10. Automatic Licensing of Downstream Recipients.
++
++  Each time you convey a covered work, the recipient automatically
++receives a license from the original licensors, to run, modify and
++propagate that work, subject to this License.  You are not responsible
++for enforcing compliance by third parties with this License.
++
++  An "entity transaction" is a transaction transferring control of an
++organization, or substantially all assets of one, or subdividing an
++organization, or merging organizations.  If propagation of a covered
++work results from an entity transaction, each party to that
++transaction who receives a copy of the work also receives whatever
++licenses to the work the party's predecessor in interest had or could
++give under the previous paragraph, plus a right to possession of the
++Corresponding Source of the work from the predecessor in interest, if
++the predecessor has it or can get it with reasonable efforts.
++
++  You may not impose any further restrictions on the exercise of the
++rights granted or affirmed under this License.  For example, you may
++not impose a license fee, royalty, or other charge for exercise of
++rights granted under this License, and you may not initiate litigation
++(including a cross-claim or counterclaim in a lawsuit) alleging that
++any patent claim is infringed by making, using, selling, offering for
++sale, or importing the Program or any portion of it.
++
++  11. Patents.
++
++  A "contributor" is a copyright holder who authorizes use under this
++License of the Program or a work on which the Program is based.  The
++work thus licensed is called the contributor's "contributor version".
++
++  A contributor's "essential patent claims" are all patent claims
++owned or controlled by the contributor, whether already acquired or
++hereafter acquired, that would be infringed by some manner, permitted
++by this License, of making, using, or selling its contributor version,
++but do not include claims that would be infringed only as a
++consequence of further modification of the contributor version.  For
++purposes of this definition, "control" includes the right to grant
++patent sublicenses in a manner consistent with the requirements of
++this License.
++
++  Each contributor grants you a non-exclusive, worldwide, royalty-free
++patent license under the contributor's essential patent claims, to
++make, use, sell, offer for sale, import and otherwise run, modify and
++propagate the contents of its contributor version.
++
++  In the following three paragraphs, a "patent license" is any express
++agreement or commitment, however denominated, not to enforce a patent
++(such as an express permission to practice a patent or covenant not to
++sue for patent infringement).  To "grant" such a patent license to a
++party means to make such an agreement or commitment not to enforce a
++patent against the party.
++
++  If you convey a covered work, knowingly relying on a patent license,
++and the Corresponding Source of the work is not available for anyone
++to copy, free of charge and under the terms of this License, through a
++publicly available network server or other readily accessible means,
++then you must either (1) cause the Corresponding Source to be so
++available, or (2) arrange to deprive yourself of the benefit of the
++patent license for this particular work, or (3) arrange, in a manner
++consistent with the requirements of this License, to extend the patent
++license to downstream recipients.  "Knowingly relying" means you have
++actual knowledge that, but for the patent license, your conveying the
++covered work in a country, or your recipient's use of the covered work
++in a country, would infringe one or more identifiable patents in that
++country that you have reason to believe are valid.
++
++  If, pursuant to or in connection with a single transaction or
++arrangement, you convey, or propagate by procuring conveyance of, a
++covered work, and grant a patent license to some of the parties
++receiving the covered work authorizing them to use, propagate, modify
++or convey a specific copy of the covered work, then the patent license
++you grant is automatically extended to all recipients of the covered
++work and works based on it.
++
++  A patent license is "discriminatory" if it does not include within
++the scope of its coverage, prohibits the exercise of, or is
++conditioned on the non-exercise of one or more of the rights that are
++specifically granted under this License.  You may not convey a covered
++work if you are a party to an arrangement with a third party that is
++in the business of distributing software, under which you make payment
++to the third party based on the extent of your activity of conveying
++the work, and under which the third party grants, to any of the
++parties who would receive the covered work from you, a discriminatory
++patent license (a) in connection with copies of the covered work
++conveyed by you (or copies made from those copies), or (b) primarily
++for and in connection with specific products or compilations that
++contain the covered work, unless you entered into that arrangement,
++or that patent license was granted, prior to 28 March 2007.
++
++  Nothing in this License shall be construed as excluding or limiting
++any implied license or other defenses to infringement that may
++otherwise be available to you under applicable patent law.
++
++  12. No Surrender of Others' Freedom.
++
++  If conditions are imposed on you (whether by court order, agreement or
++otherwise) that contradict the conditions of this License, they do not
++excuse you from the conditions of this License.  If you cannot convey a
++covered work so as to satisfy simultaneously your obligations under this
++License and any other pertinent obligations, then as a consequence you may
++not convey it at all.  For example, if you agree to terms that obligate you
++to collect a royalty for further conveying from those to whom you convey
++the Program, the only way you could satisfy both those terms and this
++License would be to refrain entirely from conveying the Program.
++
++  13. Use with the GNU Affero General Public License.
++
++  Notwithstanding any other provision of this License, you have
++permission to link or combine any covered work with a work licensed
++under version 3 of the GNU Affero General Public License into a single
++combined work, and to convey the resulting work.  The terms of this
++License will continue to apply to the part which is the covered work,
++but the special requirements of the GNU Affero General Public License,
++section 13, concerning interaction through a network will apply to the
++combination as such.
++
++  14. Revised Versions of this License.
++
++  The Free Software Foundation may publish revised and/or new versions of
++the GNU General Public License from time to time.  Such new versions will
++be similar in spirit to the present version, but may differ in detail to
++address new problems or concerns.
++
++  Each version is given a distinguishing version number.  If the
++Program specifies that a certain numbered version of the GNU General
++Public License "or any later version" applies to it, you have the
++option of following the terms and conditions either of that numbered
++version or of any later version published by the Free Software
++Foundation.  If the Program does not specify a version number of the
++GNU General Public License, you may choose any version ever published
++by the Free Software Foundation.
++
++  If the Program specifies that a proxy can decide which future
++versions of the GNU General Public License can be used, that proxy's
++public statement of acceptance of a version permanently authorizes you
++to choose that version for the Program.
++
++  Later license versions may give you additional or different
++permissions.  However, no additional obligations are imposed on any
++author or copyright holder as a result of your choosing to follow a
++later version.
++
++  15. Disclaimer of Warranty.
++
++  THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY
++APPLICABLE LAW.  EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT
++HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM "AS IS" WITHOUT WARRANTY
++OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO,
++THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++PURPOSE.  THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM
++IS WITH YOU.  SHOULD THE PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF
++ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
++
++  16. Limitation of Liability.
++
++  IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING
++WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MODIFIES AND/OR CONVEYS
++THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY
++GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING OUT OF THE
++USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED TO LOSS OF
++DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY YOU OR THIRD
++PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER PROGRAMS),
++EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF
++SUCH DAMAGES.
++
++  17. Interpretation of Sections 15 and 16.
++
++  If the disclaimer of warranty and limitation of liability provided
++above cannot be given local legal effect according to their terms,
++reviewing courts shall apply local law that most closely approximates
++an absolute waiver of all civil liability in connection with the
++Program, unless a warranty or assumption of liability accompanies a
++copy of the Program in return for a fee.
++
++                     END OF TERMS AND CONDITIONS
++
++            How to Apply These Terms to Your New Programs
++
++  If you develop a new program, and you want it to be of the greatest
++possible use to the public, the best way to achieve this is to make it
++free software which everyone can redistribute and change under these terms.
++
++  To do so, attach the following notices to the program.  It is safest
++to attach them to the start of each source file to most effectively
++state the exclusion of warranty; and each file should have at least
++the "copyright" line and a pointer to where the full notice is found.
++
++    <one line to give the program's name and a brief idea of what it does.>
++    Copyright (C) <year>  <name of author>
++
++    This program is free software: you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation, either version 3 of the License, or
++    (at your option) any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License
++    along with this program.  If not, see <http://www.gnu.org/licenses/>.
++
++Also add information on how to contact you by electronic and paper mail.
++
++  If the program does terminal interaction, make it output a short
++notice like this when it starts in an interactive mode:
++
++    <program>  Copyright (C) <year>  <name of author>
++    This program comes with ABSOLUTELY NO WARRANTY; for details type `show w'.
++    This is free software, and you are welcome to redistribute it
++    under certain conditions; type `show c' for details.
++
++The hypothetical commands `show w' and `show c' should show the appropriate
++parts of the General Public License.  Of course, your program's commands
++might be different; for a GUI interface, you would use an "about box".
++
++  You should also get your employer (if you work as a programmer) or school,
++if any, to sign a "copyright disclaimer" for the program, if necessary.
++For more information on this, and how to apply and follow the GNU GPL, see
++<http://www.gnu.org/licenses/>.
++
++  The GNU General Public License does not permit incorporating your program
++into proprietary programs.  If your program is a subroutine library, you
++may consider it more useful to permit linking proprietary applications with
++the library.  If this is what you want to do, use the GNU Lesser General
++Public License instead of this License.  But first, please read
++<http://www.gnu.org/philosophy/why-not-lgpl.html>.
+diff --git a/plugin-examples/sep_base/licenses/LGPL_LICENSE.txt b/plugin-examples/sep_base/licenses/LGPL_LICENSE.txt
+new file mode 100644
+index 0000000..65c5ca8
+--- /dev/null
++++ b/plugin-examples/sep_base/licenses/LGPL_LICENSE.txt
+@@ -0,0 +1,165 @@
++                   GNU LESSER GENERAL PUBLIC LICENSE
++                       Version 3, 29 June 2007
++
++ Copyright (C) 2007 Free Software Foundation, Inc. <http://fsf.org/>
++ Everyone is permitted to copy and distribute verbatim copies
++ of this license document, but changing it is not allowed.
++
++
++  This version of the GNU Lesser General Public License incorporates
++the terms and conditions of version 3 of the GNU General Public
++License, supplemented by the additional permissions listed below.
++
++  0. Additional Definitions.
++
++  As used herein, "this License" refers to version 3 of the GNU Lesser
++General Public License, and the "GNU GPL" refers to version 3 of the GNU
++General Public License.
++
++  "The Library" refers to a covered work governed by this License,
++other than an Application or a Combined Work as defined below.
++
++  An "Application" is any work that makes use of an interface provided
++by the Library, but which is not otherwise based on the Library.
++Defining a subclass of a class defined by the Library is deemed a mode
++of using an interface provided by the Library.
++
++  A "Combined Work" is a work produced by combining or linking an
++Application with the Library.  The particular version of the Library
++with which the Combined Work was made is also called the "Linked
++Version".
++
++  The "Minimal Corresponding Source" for a Combined Work means the
++Corresponding Source for the Combined Work, excluding any source code
++for portions of the Combined Work that, considered in isolation, are
++based on the Application, and not on the Linked Version.
++
++  The "Corresponding Application Code" for a Combined Work means the
++object code and/or source code for the Application, including any data
++and utility programs needed for reproducing the Combined Work from the
++Application, but excluding the System Libraries of the Combined Work.
++
++  1. Exception to Section 3 of the GNU GPL.
++
++  You may convey a covered work under sections 3 and 4 of this License
++without being bound by section 3 of the GNU GPL.
++
++  2. Conveying Modified Versions.
++
++  If you modify a copy of the Library, and, in your modifications, a
++facility refers to a function or data to be supplied by an Application
++that uses the facility (other than as an argument passed when the
++facility is invoked), then you may convey a copy of the modified
++version:
++
++   a) under this License, provided that you make a good faith effort to
++   ensure that, in the event an Application does not supply the
++   function or data, the facility still operates, and performs
++   whatever part of its purpose remains meaningful, or
++
++   b) under the GNU GPL, with none of the additional permissions of
++   this License applicable to that copy.
++
++  3. Object Code Incorporating Material from Library Header Files.
++
++  The object code form of an Application may incorporate material from
++a header file that is part of the Library.  You may convey such object
++code under terms of your choice, provided that, if the incorporated
++material is not limited to numerical parameters, data structure
++layouts and accessors, or small macros, inline functions and templates
++(ten or fewer lines in length), you do both of the following:
++
++   a) Give prominent notice with each copy of the object code that the
++   Library is used in it and that the Library and its use are
++   covered by this License.
++
++   b) Accompany the object code with a copy of the GNU GPL and this license
++   document.
++
++  4. Combined Works.
++
++  You may convey a Combined Work under terms of your choice that,
++taken together, effectively do not restrict modification of the
++portions of the Library contained in the Combined Work and reverse
++engineering for debugging such modifications, if you also do each of
++the following:
++
++   a) Give prominent notice with each copy of the Combined Work that
++   the Library is used in it and that the Library and its use are
++   covered by this License.
++
++   b) Accompany the Combined Work with a copy of the GNU GPL and this license
++   document.
++
++   c) For a Combined Work that displays copyright notices during
++   execution, include the copyright notice for the Library among
++   these notices, as well as a reference directing the user to the
++   copies of the GNU GPL and this license document.
++
++   d) Do one of the following:
++
++       0) Convey the Minimal Corresponding Source under the terms of this
++       License, and the Corresponding Application Code in a form
++       suitable for, and under terms that permit, the user to
++       recombine or relink the Application with a modified version of
++       the Linked Version to produce a modified Combined Work, in the
++       manner specified by section 6 of the GNU GPL for conveying
++       Corresponding Source.
++
++       1) Use a suitable shared library mechanism for linking with the
++       Library.  A suitable mechanism is one that (a) uses at run time
++       a copy of the Library already present on the user's computer
++       system, and (b) will operate properly with a modified version
++       of the Library that is interface-compatible with the Linked
++       Version.
++
++   e) Provide Installation Information, but only if you would otherwise
++   be required to provide such information under section 6 of the
++   GNU GPL, and only to the extent that such information is
++   necessary to install and execute a modified version of the
++   Combined Work produced by recombining or relinking the
++   Application with a modified version of the Linked Version. (If
++   you use option 4d0, the Installation Information must accompany
++   the Minimal Corresponding Source and Corresponding Application
++   Code. If you use option 4d1, you must provide the Installation
++   Information in the manner specified by section 6 of the GNU GPL
++   for conveying Corresponding Source.)
++
++  5. Combined Libraries.
++
++  You may place library facilities that are a work based on the
++Library side by side in a single library together with other library
++facilities that are not Applications and are not covered by this
++License, and convey such a combined library under terms of your
++choice, if you do both of the following:
++
++   a) Accompany the combined library with a copy of the same work based
++   on the Library, uncombined with any other library facilities,
++   conveyed under the terms of this License.
++
++   b) Give prominent notice with the combined library that part of it
++   is a work based on the Library, and explaining where to find the
++   accompanying uncombined form of the same work.
++
++  6. Revised Versions of the GNU Lesser General Public License.
++
++  The Free Software Foundation may publish revised and/or new versions
++of the GNU Lesser General Public License from time to time. Such new
++versions will be similar in spirit to the present version, but may
++differ in detail to address new problems or concerns.
++
++  Each version is given a distinguishing version number. If the
++Library as you received it specifies that a certain numbered version
++of the GNU Lesser General Public License "or any later version"
++applies to it, you have the option of following the terms and
++conditions either of that published version or of any later version
++published by the Free Software Foundation. If the Library as you
++received it does not specify a version number of the GNU Lesser
++General Public License, you may choose any version of the GNU Lesser
++General Public License ever published by the Free Software Foundation.
++
++  If the Library as you received it specifies that a proxy can decide
++whether future versions of the GNU Lesser General Public License shall
++apply, that proxy's public statement of acceptance of any version is
++permanent authorization for you to choose that version for the
++Library.
+diff --git a/plugin-examples/sep_base/licenses/MIT_LICENSE.txt b/plugin-examples/sep_base/licenses/MIT_LICENSE.txt
+new file mode 100644
+index 0000000..9783165
+--- /dev/null
++++ b/plugin-examples/sep_base/licenses/MIT_LICENSE.txt
+@@ -0,0 +1,22 @@
++The MIT License (MIT)
++
++Copyright (c) 2014-2016: SEP developers
++
++Permission is hereby granted, free of charge, to any person obtaining
++a copy of this software and associated documentation files (the
++"Software"), to deal in the Software without restriction, including
++without limitation the rights to use, copy, modify, merge, publish,
++distribute, sublicense, and/or sell copies of the Software, and to
++permit persons to whom the Software is furnished to do so, subject to
++the following conditions:
++
++The above copyright notice and this permission notice shall be
++included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+diff --git a/plugin-examples/sep_base/licenses/NOTICE.txt b/plugin-examples/sep_base/licenses/NOTICE.txt
+new file mode 100644
+index 0000000..2f330d9
+--- /dev/null
++++ b/plugin-examples/sep_base/licenses/NOTICE.txt
+@@ -0,0 +1,49 @@
++SEP 基础库插件（sep_base）随附的第三方软件
++==========================================
++
++本插件本身不提供任何功能，只把 SEP 提供给其他插件使用。
++
++SEP（Source Extraction and Photometry）1.4.1
++  主页与源代码：https://github.com/sep-developers/sep
++  （本版本对应标签 v1.4.1：https://github.com/sep-developers/sep/tree/v1.4.1）
++  作者：见 AUTHORS.md
++
++许可证
++------
++SEP 整体以 GNU 较宽松通用公共许可证（LGPL）第 3 版或（由您选择）任何更新版本发布：
++  * 由 SExtractor 派生的代码：LGPLv3+，全文见 LGPL_LICENSE.txt；
++    LGPL 第 3 版以 GNU 通用公共许可证第 3 版为基础，全文见 GPL-3.0.txt；
++  * 由 photutils 派生的代码（src/overlap.h）：BSD 3-Clause，见 BSD_LICENSE.txt；
++  * Python 封装（sep.pyx）：MIT，见 MIT_LICENSE.txt。
++
++本插件包含的文件
++----------------
++便携版中，vendor\sep.cp312-win_amd64.pyd 是未经修改的 SEP 1.4.1 编译模块
++（来自 conda-forge 软件包 sep-1.4.1-py312h196c9fc_3，适用于 CPython 3.12、
++64 位 Windows、NumPy 2）。
++
++替换 SEP
++--------
++SEP 以独立的动态模块形式提供，您可以随时替换它：把您自己从上述源代码
++（或其修改版）编译得到、与本程序匹配（CPython 3.12、64 位 Windows、NumPy 2）
++的 sep.cp312-win_amd64.pyd 放入 vendor 文件夹，覆盖原文件后重新启动本程序即可。
++删除 vendor 文件夹中的文件则会使本插件及依赖它的插件不再加载，主程序不受影响。
++
++如需本插件所含 SEP 版本的完整源代码，可从上面的地址获取；
++也可以联系本程序的发布者索取。
++
++-----------------------------------------------------------------------------
++
++Third-party software shipped with the SEP base plugin (sep_base)
++
++SEP (Source Extraction and Photometry) 1.4.1,
++https://github.com/sep-developers/sep (tag v1.4.1). Authors: see AUTHORS.md.
++SEP as a whole is licensed under the GNU LGPL version 3 or (at your option)
++any later version (LGPL_LICENSE.txt, which supplements GPL-3.0.txt). Code
++derived from photutils is BSD 3-Clause (BSD_LICENSE.txt); the Python wrapper
++is MIT (MIT_LICENSE.txt).
++
++In the portable build, vendor\sep.cp312-win_amd64.pyd is the unmodified SEP
++1.4.1 extension module from the conda-forge package sep-1.4.1-py312h196c9fc_3.
++You may replace it with your own build of SEP (or a modified version) for
++CPython 3.12, 64-bit Windows and NumPy 2; restart the viewer afterwards.
+diff --git a/plugin-examples/sep_base/plugin.json b/plugin-examples/sep_base/plugin.json
+new file mode 100644
+index 0000000..c0d3bb3
+--- /dev/null
++++ b/plugin-examples/sep_base/plugin.json
+@@ -0,0 +1,8 @@
++{
++  "id": "sep_base",
++  "name": "SEP 基础库",
++  "version": "1.0.0",
++  "api_version": 1,
++  "module": "sep_base",
++  "description": "只向其他插件提供 SEP（Source Extraction and Photometry），自身没有菜单项。SEP 以 LGPLv3+ 发布，见 licenses 文件夹。"
++}
+diff --git a/plugin-examples/sep_base/sep_base.py b/plugin-examples/sep_base/sep_base.py
+new file mode 100644
+index 0000000..cc74074
+--- /dev/null
++++ b/plugin-examples/sep_base/sep_base.py
+@@ -0,0 +1,57 @@
++"""SEP base plugin: offers the SEP library to other plugins and does nothing else.
++
++SEP (Source Extraction and Photometry, https://github.com/sep-developers/sep)
++is SExtractor's core as a library. It is a compiled module, so it is not part
++of the viewer: the portable build ships it here, in ``vendor``, as
++``sep.cp312-win_amd64.pyd`` (CPython 3.12, 64-bit Windows, NumPy 2). From a
++source checkout the ``sep`` package installed in the environment is used.
++
++Plugins that use SEP list ``"sep_base"`` in the ``requires`` of their
++``plugin.json`` and call ``context.service("sep")``, which returns the
++``sep`` module. They load only after this plugin loaded; when SEP cannot be
++loaded they are not loaded either, and the viewer itself is not affected.
++
++SEP is licensed under the LGPL v3 or later; see ``licenses``.
++"""
++from __future__ import annotations
++
++import importlib.machinery
++import importlib.util
++from pathlib import Path
++import sys
++
++VENDOR = Path(__file__).resolve().parent / "vendor"
++SERVICE = "sep"
++
++
++def load_sep():
++    """The ``sep`` module: the one already imported, the one in ``vendor``, or the installed one."""
++    module = sys.modules.get("sep")
++    if module is not None:
++        return module
++    for suffix in importlib.machinery.EXTENSION_SUFFIXES:  # ".cp312-win_amd64.pyd", ".pyd" on Windows
++        path = VENDOR / f"sep{suffix}"
++        if path.is_file():
++            spec = importlib.util.spec_from_file_location("sep", path)
++            module = importlib.util.module_from_spec(spec)
++            sys.modules["sep"] = module
++            try:
++                spec.loader.exec_module(module)
++            except BaseException:
++                sys.modules.pop("sep", None)
++                raise
++            return module
++    wanted = f"sep{importlib.machinery.EXTENSION_SUFFIXES[0]}"
++    others = sorted(p.name for p in VENDOR.glob("sep*")) if VENDOR.is_dir() else []
++    if others:
++        raise ImportError(f"vendor 中的 SEP（{', '.join(others)}）与本程序的 Python 不匹配，需要 {wanted}")
++    try:
++        import sep
++    except ImportError as exc:
++        raise ImportError(f"找不到 SEP：请把 {wanted} 放入 {VENDOR}，或在源码环境中安装 sep") from exc
++    return sep
++
++
++def register(context):
++    sep = load_sep()
++    context.provide(SERVICE, sep)
+diff --git a/plugin-examples/sep_centroid/plugin.json b/plugin-examples/sep_centroid/plugin.json
+new file mode 100644
+index 0000000..37d57b7
+--- /dev/null
++++ b/plugin-examples/sep_centroid/plugin.json
+@@ -0,0 +1,9 @@
++{
++  "id": "sep_centroid",
++  "name": "SEP 质心",
++  "version": "1.0.0",
++  "api_version": 1,
++  "module": "sep_centroid",
++  "requires": ["sep_base"],
++  "description": "按 Q（可在“插件快捷键…”中更改）后单击目标，用 SEP 的窗口质心（winpos）重新定位，并在目标上画绿色圆圈。"
++}
+diff --git a/plugin-examples/sep_centroid/sep_centroid.py b/plugin-examples/sep_centroid/sep_centroid.py
+new file mode 100644
+index 0000000..fcb358a
+--- /dev/null
++++ b/plugin-examples/sep_centroid/sep_centroid.py
+@@ -0,0 +1,130 @@
++"""Centroid with SEP: press Q, click near a star, and a green circle marks its centroid.
++
++The click only says which source is meant. Around it a small cutout gets a
++local background (``sep.Background``), the nearest source is detected
++(``sep.extract``), its half-light radius r50 measured (``sep.flux_radius``)
++and its position refined with SEP's windowed centroid (``sep.winpos``, the
++XWIN_IMAGE/YWIN_IMAGE of SExtractor) using a Gaussian window of
++sigma = 2 / 2.35 * r50, as SEP's documentation recommends.
++
++The circle is centred on that position with a radius of 3 * r50 (about
++1.5 FWHM for a Gaussian star), at least 3 pixels. Nothing else is shown; when
++there is no source near the click, a short message says so.
++
++Needs the ``sep_base`` plugin, which provides SEP.
++"""
++from __future__ import annotations
++
++import math
++
++import numpy as np
++from PySide6.QtGui import QKeySequence
++
++DETECT_SIGMA = 3.0  # detection threshold in units of the cutout's background noise
++MIN_AREA = 3  # pixels above the threshold for a detection
++HALF_SIZES = (16, 48)  # cutout half-widths; the larger one is used for large sources
++MAX_FOOTPRINT = 0.25  # largest part of the cutout a source may cover before a larger cutout is used
++MAX_OFFSET = 8.0  # pixels between the click and the source, or 4 * its size if larger
++COLOR = "#33dd55"
++LINE_WIDTH = 2.0
++MIN_RADIUS = 3.0
++RADIUS_PER_R50 = 3.0
++
++
++def measure(sep, data: np.ndarray, x: float, y: float) -> tuple[float, float, float] | None:
++    """Centroid (x, y) and half-light radius of the source nearest to (x, y), or None.
++
++    ``data`` is a 2-D image, ``x`` and ``y`` zero-based pixel positions
++    (column, row; the centre of ``data[0, 0]`` is (0, 0)), as in SEP.
++    """
++    result = None
++    for half in HALF_SIZES:
++        found = _measure(sep, data, x, y, half)
++        if found is not None:
++            result = found[:3]
++            # Done when the circle fits and the source leaves enough sky for the background.
++            if RADIUS_PER_R50 * found[2] + 3 <= half and found[3] <= MAX_FOOTPRINT:
++                break
++    return result
++
++
++def _measure(sep, data: np.ndarray, x: float, y: float, half: int):
++    """(x, y, r50, fraction of the cutout covered by the source) or None."""
++    height, width = data.shape
++    cx, cy = int(round(x)), int(round(y))
++    x0, x1 = max(0, cx - half), min(width, cx + half + 1)
++    y0, y1 = max(0, cy - half), min(height, cy + half + 1)
++    if x1 - x0 < 5 or y1 - y0 < 5:
++        return None
++    # SEP wants C-contiguous data in native byte order.
++    cut = np.ascontiguousarray(data[y0:y1, x0:x1], dtype=np.float64)
++    bad = ~np.isfinite(cut)
++    if bad.all():
++        return None
++    mask = bad.astype(np.uint8)
++    cut[bad] = 0.0
++    background = sep.Background(cut, mask=mask, bw=cut.shape[1], bh=cut.shape[0], fw=1, fh=1)
++    sub = cut - background.back()
++    sub[bad] = 0.0
++    noise = float(background.globalrms)
++    if not (math.isfinite(noise) and noise > 0):
++        peak = float(np.abs(sub).max())
++        if peak == 0:
++            return None
++        noise = peak * 1e-3  # a noiseless image: detect anything clearly above the background
++    try:
++        objects = sep.extract(sub, DETECT_SIGMA, err=noise, mask=mask, minarea=MIN_AREA)
++    except Exception:  # e.g. too many pixels above the threshold in a crowded cutout
++        return None
++    if len(objects) == 0:
++        return None
++    px, py = x - x0, y - y0
++    distance = np.hypot(objects["x"] - px, objects["y"] - py)
++    nearest = int(np.argmin(distance))
++    source = objects[nearest]
++    a, b = float(source["a"]), float(source["b"])
++    if distance[nearest] > max(MAX_OFFSET, 4.0 * a):
++        return None
++    ox, oy = np.array([source["x"]]), np.array([source["y"]])
++    r50, flags = sep.flux_radius(sub, ox, oy, np.array([max(6.0 * a, 3.0)]), 0.5, mask=mask, subpix=5)
++    r50 = float(r50[0])
++    if not (math.isfinite(r50) and r50 > 0):
++        r50 = 1.1774 * math.sqrt(max(a * b, 0.25))  # Gaussian: r50 = 1.1774 sigma
++    sigma = 2.0 / 2.35 * r50
++    wx, wy, flags = sep.winpos(sub, ox, oy, np.array([sigma]), mask=mask)
++    wx, wy = float(wx[0]), float(wy[0])
++    if not (math.isfinite(wx) and math.isfinite(wy)) or math.hypot(wx - ox[0], wy - oy[0]) > 2 * r50 + 1:
++        wx, wy = float(ox[0]), float(oy[0])  # the windowed centroid did not converge
++    return wx + x0, wy + y0, r50, float(source["npix"]) / cut.size
++
++
++def register(context):
++    sep = context.service("sep")
++    overlay = context.overlay()
++
++    def on_pick(x: float, y: float) -> None:
++        frame = context.frame()
++        if frame is None or frame.data is None:
++            return
++        result = measure(sep, frame.data, x, y)
++        if result is None:
++            context.toast("此处未找到目标")
++            return
++        cx, cy, r50 = result
++        overlay.add_circle(cx, cy, max(MIN_RADIUS, RADIUS_PER_R50 * r50), COLOR, LINE_WIDTH)
++
++    def start() -> None:
++        if context.is_picking():  # the same key again cancels
++            context.cancel_pick()
++            return
++        frame = context.frame()
++        if frame is None or not frame.is_fits or frame.data is None:
++            context.toast("质心测量只适用于 FITS 图像")
++            return
++        key = measure_action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
++        cancel = f"再按 {key} 或 Esc 取消" if key else "按 Esc 取消"
++        context.pick_point(on_pick, f"单击目标测量质心（{cancel}）")
++
++    measure_action = context.add_action("测量质心", start, shortcut="Q", name="measure", needs_image=True,
++                                        tip="单击目标，用 SEP 窗口质心定位并画圈")
++    context.add_action("清除质心标记", overlay.clear, name="clear", needs_image=True)
+diff --git a/scripts/build_windows.ps1 b/scripts/build_windows.ps1
+index 4d26ac4..b2b6f9e 100644
+--- a/scripts/build_windows.ps1
++++ b/scripts/build_windows.ps1
+@@ -71,7 +71,8 @@ try {
+     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit $LASTEXITCODE)." }
+ 
+     # Plugins (experimental): an empty plugins folder with its README, and the
+-    # example plugins beside it. The smoke test loads png_export from there.
++    # example plugins beside it. The smoke test loads png_export, sep_base and
++    # sep_centroid from there.
+     $examples = Join-Path $appDirectory 'plugin-examples'
+     $pluginsDir = Join-Path $appDirectory 'plugins'
+     foreach ($folder in @($examples, $pluginsDir)) {
+@@ -81,6 +82,19 @@ try {
+     Get-ChildItem -LiteralPath $examples -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'portable\plugins') -Destination $pluginsDir -Recurse
+ 
++    # SEP (LGPLv3+) is not part of the viewer: the sep_base example carries the
++    # compiled module of the build Python (CPython 3.12, NumPy 2) in its vendor
++    # folder, next to SEP's licence texts.
++    $sepFile = & $Python -c 'import sep; print(sep.__file__)'
++    if ($LASTEXITCODE -ne 0 -or -not $sepFile) { throw "SEP is not installed for $Python; the sep_base example needs it." }
++    $sepFile = "$sepFile".Trim()
++    if ((Split-Path -Leaf $sepFile) -notlike 'sep.cp312-win_amd64.pyd') {
++        throw "Expected sep.cp312-win_amd64.pyd, found $sepFile"
++    }
++    $vendor = Join-Path $examples 'sep_base\vendor'
++    New-Item -ItemType Directory -Force -Path $vendor | Out-Null
++    Copy-Item -LiteralPath $sepFile -Destination $vendor
++
+     Write-Host 'Smoke-testing the frozen app...'
+     $env:PATH = (Join-Path $env:SystemRoot 'System32') + ';' + $env:SystemRoot
+     [Environment]::SetEnvironmentVariable('PYTHONPATH', $null, 'Process')
+diff --git a/scripts/portable/plugins/README.txt b/scripts/portable/plugins/README.txt
+index b32dc2e..eea8978 100644
+--- a/scripts/portable/plugins/README.txt
++++ b/scripts/portable/plugins/README.txt
+@@ -10,9 +10,19 @@
+               按当前拉伸、显示范围、反色、对比度和亮度导出全分辨率 PNG，
+               FITS 第一行在底部（与屏幕一致），不含光标、标记等界面叠加。
+               启用方法：把 plugin-examples\png_export 整个文件夹复制到本文件夹。
++  sep_base    SEP 基础库。自身没有菜单项，只把 SEP（Source Extraction and Photometry）
++              提供给其他插件；SEP 以 LGPLv3+ 发布，许可证与源代码地址见其 licenses 文件夹。
++  sep_centroid  SEP 质心。按 Q 后单击目标，用 SEP 的窗口质心（winpos）重新定位，
++              并在目标上画绿色圆圈（半径为 3 倍半光半径）；再按 Q 或 Esc 取消。
++              右键菜单“清除质心标记”删除圆圈。只适用于 FITS 图像。
++              需要 sep_base：把 sep_base 和 sep_centroid 两个文件夹都复制到本文件夹。
++
++快捷键：右键菜单“插件快捷键…”可以更改或清除插件功能的快捷键，下次启动仍然有效。
+ 
+ 注意：
+ - 插件接口是实验版本（API 1），以后可能变化。
+-- 插件只能使用便携版自带的模块：NumPy、Astropy、PySide6 的 QtCore/QtGui/QtWidgets/QtNetwork，
+-  以及 Python 标准库中已收录的部分；需要其他第三方库的插件在便携版中无法加载。
++- 插件可以使用便携版自带的模块：NumPy、Astropy、PySide6 的 QtCore/QtGui/QtWidgets/QtNetwork，
++  以及 Python 标准库中已收录的部分。其他第三方库须由插件自带（如 sep_base 的 vendor 文件夹），
++  编译模块须与本程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。
++- 一个插件依赖的插件（plugin.json 中的 requires）缺失或加载失败时，它也不会加载，主程序不受影响。
+ - 插件与本程序在同一进程中运行，拥有与你相同的权限。只放入来源可信的插件。
+diff --git a/src/astroview_lite/app.py b/src/astroview_lite/app.py
+index f816cec..1a8c1fa 100644
+--- a/src/astroview_lite/app.py
++++ b/src/astroview_lite/app.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import argparse
++import importlib.util
+ import json
+ import os
+ from pathlib import Path
+@@ -210,6 +211,68 @@ def smoke_test_plugins(folder: Path) -> dict:
+     return result
+ 
+ 
++def smoke_test_sep(folder: Path) -> dict:
++    """Load sep_base and sep_centroid from the shipped examples, then measure a synthetic star.
++
++    In the portable build SEP must come from sep_base's ``vendor`` folder: the
++    viewer itself does not include it.
++    """
++    import numpy as np
++    from astropy.io import fits
++    from PySide6.QtCore import QEvent, QPointF, Qt
++    from PySide6.QtGui import QMouseEvent
++    from .plugins import PluginHost
++    from .window import MainWindow
++
++    result = {"sepLoaded": False, "sepCentroid": False}
++    height, width, x, y, sigma = 60, 80, 47.3, 18.6, 2.0
++    yy, xx = np.mgrid[:height, :width]
++    star = 100 + 800 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2))
++    noise = np.random.default_rng(3).normal(0, 2, star.shape)
++    path = folder / "star.fits"
++    fits.PrimaryHDU((star + noise).astype(np.float32)).writeto(path)
++    settings = QSettings(str(folder / "sep-settings.ini"), QSettings.Format.IniFormat)
++    window = MainWindow(settings)
++    try:
++        window.resize(800, 600)
++        window.show()
++        host = PluginHost(window, settings)
++        host.load([plugin_examples()])
++        loaded = host.loaded()
++        sep = sys.modules.get("sep")
++        result["sepFile"] = getattr(sep, "__file__", "")
++        result["sepLoaded"] = "sep_base" in loaded and "sep_centroid" in loaded
++        if getattr(sys, "frozen", False):
++            vendor = (plugin_examples() / "sep_base" / "vendor").resolve()
++            result["sepLoaded"] = result["sepLoaded"] and Path(result["sepFile"]).resolve().parent == vendor
++        if not result["sepLoaded"]:
++            result["sepStatus"] = [(p.id, p.status, p.error) for p in host.plugins]
++            return result
++        loop = QEventLoop()
++        window.frameChanged.connect(loop.quit)
++        QTimer.singleShot(60_000, loop.quit)
++        window.open_paths([path])
++        loop.exec()
++        measure = host.get("sep_centroid").actions[0]
++        measure.trigger()
++        canvas = window.canvas
++        point = canvas.image_to_widget(QPointF(x + 2 + 0.5, height - (y - 1) - 0.5))  # near the star
++        left = Qt.MouseButton.LeftButton
++        for kind, buttons in ((QEvent.Type.MouseButtonPress, left),
++                              (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
++            QApplication.sendEvent(canvas, QMouseEvent(kind, point, QPointF(canvas.mapToGlobal(point.toPoint())),
++                                                       left, buttons, Qt.KeyboardModifier.NoModifier))
++        circles = canvas.overlay("sep_centroid")
++        if len(circles) == 1:
++            circle = circles[0]
++            result["sepCircle"] = [round(circle.x, 3), round(circle.y, 3), round(circle.radius, 3)]
++            result["sepCentroid"] = (abs(circle.x - (x + 0.5)) < 0.1 and abs(circle.y - (height - y - 0.5)) < 0.1
++                                     and 5.0 < circle.radius < 9.0)  # 3 * r50 = 3 * 1.1774 * sigma ≈ 7.1
++    finally:
++        window.close()
++    return result
++
++
+ def run_smoke_test(report: Path) -> int:
+     """Open a generated FITS file headlessly; used to verify packaged builds."""
+     import numpy as np
+@@ -257,6 +320,9 @@ def run_smoke_test(report: Path) -> int:
+                     time.sleep(0.01)
+             server.close()
+             result.update(smoke_test_plugins(Path(folder)))
++            check_sep = getattr(sys, "frozen", False) or importlib.util.find_spec("sep") is not None
++            if check_sep:
++                result.update(smoke_test_sep(Path(folder)))
+             result.update(
+                 loaded=frame is not None and frame.width == 96 and frame.height == 64,
+                 compressedHdu=frame is not None and frame.hdu_index == 1,
+@@ -266,7 +332,7 @@ def run_smoke_test(report: Path) -> int:
+                 singleInstance=sent == [True] and received == [[str(path)]],
+             )
+             checks = ["loaded", "compressedHdu", "wcs", "cubeListed", "rendered", "singleInstance",
+-                      "pluginLoaded", "pluginExport"]
++                      "pluginLoaded", "pluginExport"] + (["sepLoaded", "sepCentroid"] if check_sep else [])
+             if getattr(sys, "frozen", False):
+                 # The portable build keeps its settings beside the executable.
+                 ini = Path(sys.executable).resolve().with_name(PORTABLE_SETTINGS)
+diff --git a/src/astroview_lite/canvas.py b/src/astroview_lite/canvas.py
+index 09dddc1..c23629b 100644
+--- a/src/astroview_lite/canvas.py
++++ b/src/astroview_lite/canvas.py
+@@ -1,12 +1,14 @@
+ """Image canvas: zoom about the cursor, drag to pan, pixel-exact magnification.
+ 
+ It also draws the transient overlays (loading badge, toast, pinned-pixel
+-marker, overview map, full-screen information bar) and turns raw mouse input
+-into intents: a click, a right-click for the menu, a right-drag to adjust
+-contrast and bias.
++marker, overview map, full-screen information bar, shapes added by plugins)
++and turns raw mouse input into intents: a click, a right-click for the menu,
++a right-drag to adjust contrast and bias, or a picked point while a plugin
++waits for one.
+ """
+ from __future__ import annotations
+ 
++from dataclasses import dataclass
+ import math
+ 
+ import numpy as np
+@@ -35,6 +37,18 @@ MINIMAP_SIDE = 180
+ MARGIN = 12
+ INFO_IDLE_MS = 2500
+ _IDENTITY_TABLE = [0xFF000000 | i * 0x010101 for i in range(256)]
++MIN_OVERLAY_RADIUS = 3.0  # logical pixels, so a circle stays visible when zoomed out
++
++
++@dataclass
++class OverlayCircle:
++    """A circle over the image; centre in image coordinates (top-left origin, pixel i spans [i, i + 1))."""
++
++    x: float
++    y: float
++    radius: float  # image pixels
++    color: QColor
++    width: float = 2.0  # logical pixels at every zoom
+ 
+ 
+ class ImageCanvas(QWidget):
+@@ -52,6 +66,8 @@ class ImageCanvas(QWidget):
+     adjustMoved = Signal(float, float)  # right-drag distance as fractions of the view size
+     adjustFinished = Signal()
+     linkActivated = Signal(str)
++    picked = Signal(object)  # QPointF in image pixels: the click that ended pick mode
++    pickCancelled = Signal()
+ 
+     def __init__(self, parent=None):
+         super().__init__(parent)
+@@ -75,6 +91,9 @@ class ImageCanvas(QWidget):
+         self._busy_text = ""
+         self._toast = ""
+         self._marker: QPointF | None = None
++        self._overlays: dict[str, list[OverlayCircle]] = {}
++        self._pick_prompt: str | None = None  # waiting for a click on the image
++        self._ignore_double = False  # the second half of a double-click that picked a point
+         self._press: tuple[Qt.MouseButton, QPointF] | None = None
+         self._moved = False
+         self._drag_from: QPointF | None = None
+@@ -155,6 +174,7 @@ class ImageCanvas(QWidget):
+ 
+     def set_message(self, text: str, links: list[tuple[str, str, str]] = ()) -> None:
+         """Replace the image by a centred message, optionally with clickable links."""
++        self.cancel_pick()
+         self._levels = []
+         self._message = text
+         self._links = list(links)
+@@ -187,6 +207,43 @@ class ImageCanvas(QWidget):
+         self._marker = QPointF(point) if point is not None else None
+         self.update()
+ 
++    def set_overlay(self, key: str, circles: list[OverlayCircle]) -> None:
++        """Replace the shapes of one layer (e.g. one plugin's); an empty list removes the layer."""
++        if circles:
++            self._overlays[key] = list(circles)
++        else:
++            self._overlays.pop(key, None)
++        self.update()
++
++    def overlay(self, key: str) -> list[OverlayCircle]:
++        return list(self._overlays.get(key, []))
++
++    def begin_pick(self, prompt: str) -> None:
++        """Wait for one left click on the image and report it with ``picked``.
++
++        Dragging still pans and the click is not reported as ``clicked``.
++        Clicks beside the image are ignored. A wait already running is
++        cancelled first.
++        """
++        self.cancel_pick()
++        self._pick_prompt = prompt
++        self.update()
++
++    def cancel_pick(self) -> bool:
++        """End a wait for a click; False when there was none."""
++        if self._pick_prompt is None:
++            return False
++        self._pick_prompt = None
++        self.update()
++        self.pickCancelled.emit()
++        return True
++
++    def is_picking(self) -> bool:
++        return self._pick_prompt is not None
++
++    def pick_prompt(self) -> str:
++        return self._pick_prompt or ""
++
+     def set_info_bar(self, enabled: bool) -> None:
+         """Bottom information bar for full screen: shown on mouse movement, fades when idle."""
+         self._info_enabled = enabled
+@@ -448,6 +505,8 @@ class ImageCanvas(QWidget):
+             self._paint_message(painter)
+         else:
+             self._paint_image(painter)
++            if self._overlays:
++                self._paint_overlays(painter)
+             if self._marker is not None:
+                 self._paint_marker(painter)
+             if self.minimap_visible():
+@@ -458,6 +517,8 @@ class ImageCanvas(QWidget):
+             self._paint_toast(painter)
+         if self._busy_text:
+             self._paint_badge(painter, self._busy_text)
++        if self._pick_prompt:
++            self._paint_badge(painter, self._pick_prompt, row=1 if self._busy_text else 0)
+         painter.end()
+ 
+     def _paint_message(self, painter: QPainter) -> None:
+@@ -511,6 +572,26 @@ class ImageCanvas(QWidget):
+                         (x1 - x0) * step_x, (y1 - y0) * step_y)
+         painter.drawImage(target, level, QRectF(x0, y0, x1 - x0, y1 - y0))
+ 
++    def _paint_overlays(self, painter: QPainter) -> None:
++        dpr = self.devicePixelRatioF()
++        # The same device-pixel snapping as the image, so shapes stay on their pixels.
++        origin = QPointF(round(self._offset.x() * dpr) / dpr, round(self._offset.y() * dpr) / dpr)
++        view = QRectF(self.rect())
++        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
++        painter.setBrush(Qt.BrushStyle.NoBrush)
++        for circles in self._overlays.values():
++            for circle in circles:
++                centre = origin + QPointF(circle.x, circle.y) * self._scale
++                radius = max(MIN_OVERLAY_RADIUS, circle.radius * self._scale)
++                reach = radius + circle.width
++                if not view.intersects(QRectF(centre.x() - reach, centre.y() - reach, 2 * reach, 2 * reach)):
++                    continue
++                pen = QPen(circle.color, circle.width)
++                pen.setCosmetic(True)
++                painter.setPen(pen)
++                painter.drawEllipse(centre, radius, radius)
++        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
++
+     def _paint_marker(self, painter: QPainter) -> None:
+         centre = self.image_to_widget(self._marker)
+         half = self._scale / 2
+@@ -586,10 +667,11 @@ class ImageCanvas(QWidget):
+         width, height = metrics.horizontalAdvance(text) + 28, metrics.height() + 14
+         self._paint_box(painter, QRectF((self.width() - width) / 2, 16, width, height), text)
+ 
+-    def _paint_badge(self, painter: QPainter, text: str) -> None:
++    def _paint_badge(self, painter: QPainter, text: str, row: int = 0) -> None:
+         metrics = painter.fontMetrics()
+         text = metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, max(40, self.width() // 2))
+-        box = QRectF(MARGIN, MARGIN, metrics.horizontalAdvance(text) + 20, metrics.height() + 10)
++        height = metrics.height() + 10
++        box = QRectF(MARGIN, MARGIN + row * (height + 6), metrics.horizontalAdvance(text) + 20, height)
+         self._paint_box(painter, box, text)
+ 
+     # ----------------------------------------------------------------- events
+@@ -610,6 +692,7 @@ class ImageCanvas(QWidget):
+     def mousePressEvent(self, event) -> None:
+         position = event.position()
+         button = event.button()
++        self._ignore_double = False
+         if button == Qt.MouseButton.LeftButton:
+             if self._on_minimap(position):
+                 self._minimap_drag = True
+@@ -664,17 +747,32 @@ class ImageCanvas(QWidget):
+                 self.setCursor(Qt.CursorShape.CrossCursor)
+                 self._update_hover_cursor(event.position())
+                 if not self._moved and self._levels:
+-                    # Wait for a possible double-click before reporting a click.
+-                    self._click_point = self.widget_to_image(start)
+-                    self._click_timer.start()
++                    point = self.widget_to_image(start)
++                    if self._pick_prompt is not None:
++                        self._finish_pick(point)
++                    else:
++                        # Wait for a possible double-click before reporting a click.
++                        self._click_point = point
++                        self._click_timer.start()
+             elif self._moved:
+                 self.adjustFinished.emit()
+             else:
+                 self.contextMenuRequested.emit(event.position().toPoint())
+         super().mouseReleaseEvent(event)
+ 
++    def _finish_pick(self, point: QPointF) -> None:
++        if not (0 <= point.x() < self.image_width() and 0 <= point.y() < self.image_height()):
++            return  # beside the image: keep waiting
++        self._pick_prompt = None
++        self._ignore_double = True
++        self.update()
++        self.picked.emit(point)
++
+     def mouseDoubleClickEvent(self, event) -> None:
+         position = event.position()
++        if self._ignore_double:  # the first click already picked a point
++            self._ignore_double = False
++            return
+         if (event.button() == Qt.MouseButton.LeftButton and self._levels
+                 and not self._on_minimap(position)):
+             self._click_timer.stop()
+diff --git a/src/astroview_lite/plugin_api.py b/src/astroview_lite/plugin_api.py
+index 05db5fa..b9abed1 100644
+--- a/src/astroview_lite/plugin_api.py
++++ b/src/astroview_lite/plugin_api.py
+@@ -6,28 +6,41 @@ defines ``register(context)``; it receives a :class:`PluginContext` and adds
+ its menu actions there. Plugins only use this module, never the window or the
+ canvas directly.
+ 
++``plugin.json`` holds ``id``, ``name``, ``version``, ``api_version`` (1),
++``module`` and optionally ``requires``: ids of plugins that must load first
++(for example a base plugin providing a library through :meth:`PluginContext.provide`).
++
++Pixel coordinates (x, y) used by :meth:`PluginContext.frame`,
++:meth:`PluginContext.pick_point` and overlays follow NumPy and SEP: zero-based,
++the centre of ``data[row, col]`` is at ``(col, row)``. For FITS, row 0 is FITS
++row y = 1 (drawn at the bottom), so the FITS pixel number is ``(x + 1, y + 1)``.
++For ordinary images row 0 is the top row.
++
+ Threads: everything here runs on the GUI thread, including action callbacks.
+ 
+ Modules a plugin may import in the portable build: NumPy, Astropy, PySide6's
+ QtCore, QtGui, QtWidgets and QtNetwork, and the parts of the standard library
+ the viewer and those packages use (the build only ships what they import).
+-Anything else is not shipped and fails to import there.
++Anything else is not shipped; a plugin may carry its own compiled modules,
++which must match the viewer's Python (CPython 3.12, 64-bit Windows, NumPy 2).
+ """
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ from pathlib import Path
+-from typing import TYPE_CHECKING, Callable
++from typing import TYPE_CHECKING, Any, Callable
+ 
+-from PySide6.QtGui import QAction, QImage
++from PySide6.QtGui import QAction, QColor, QImage
+ 
+ from . import APP_NAME, __version__ as APP_VERSION
+ 
+ if TYPE_CHECKING:
++    import numpy as np
+     from PySide6.QtWidgets import QWidget
+ 
+ API_VERSION = 1
+-__all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplaySnapshot", "PluginContext"]
++__all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplaySnapshot", "FrameView", "Overlay",
++           "PluginContext"]
+ 
+ 
+ @dataclass(frozen=True)
+@@ -61,12 +74,61 @@ class DisplaySnapshot:
+         return self.kind == "fits"
+ 
+ 
++@dataclass(frozen=True)
++class FrameView:
++    """The frame on screen: its pixel values, read-only (see the coordinate note above).
++
++    ``data`` is the displayed FITS plane as a read-only NumPy array (copy it
++    before changing it); None for ordinary images. ``wcs`` is the celestial
++    Astropy WCS or None.
++    """
++
++    path: Path
++    kind: str
++    width: int
++    height: int
++    data: np.ndarray | None = None
++    hdu: int | None = None
++    plane: int = 0
++    unit: str = ""
++    wcs: Any = None
++
++    @property
++    def is_fits(self) -> bool:
++        return self.kind == "fits"
++
++
++class Overlay:
++    """A plugin's own drawing layer over the image (pixel coordinates as above).
++
++    Shapes stay while the same image is shown, also when its display settings
++    change, and are removed when another image, HDU or plane is shown.
++    Line widths are in screen pixels, so they look the same at every zoom.
++    """
++
++    def __init__(self, host, info):
++        self._host = host
++        self._info = info
++
++    def add_circle(self, x: float, y: float, radius: float, color: QColor | str = "#33dd55",
++                   width: float = 2.0) -> None:
++        """Circle of ``radius`` image pixels centred on pixel position (x, y)."""
++        self._host.overlay_add_circle(self._info, x, y, radius, QColor(color), width)
++
++    def clear(self) -> None:
++        self._host.overlay_clear(self._info)
++
++    def count(self) -> int:
++        return self._host.overlay_count(self._info)
++
++
+ class PluginContext:
+     """What a plugin may use. One per plugin; given to ``register``."""
+ 
+     def __init__(self, host, info):
+         self._host = host
+         self._info = info
++        self._overlay: Overlay | None = None
+ 
+     @property
+     def api_version(self) -> int:
+@@ -80,22 +142,63 @@ class PluginContext:
+     def plugin_dir(self) -> Path:
+         return self._info.folder
+ 
++    # ------------------------------------------------------------ actions
+     def add_action(self, text: str, callback: Callable[[], None], *, shortcut: str = "",
+-                   tip: str = "", needs_image: bool = False) -> QAction:
++                   tip: str = "", needs_image: bool = False, name: str = "") -> QAction:
+         """Add an entry to the image's context menu and the shortcut help.
+ 
+-        ``shortcut`` is dropped (with a warning) when the viewer already uses
+-        it. With ``needs_image`` the action is disabled while nothing is shown.
+-        Exceptions from ``callback`` are caught and reported; a plugin whose
+-        callbacks keep failing is switched off for the session.
++        ``shortcut`` is the default; the user can change it in “插件快捷键…”,
++        which is remembered under ``name`` (default: ``text``). A shortcut the
++        viewer already uses is dropped with a warning. With ``needs_image`` the
++        action is disabled while nothing is shown. Exceptions from ``callback``
++        are caught and reported; a plugin whose callbacks keep failing is
++        switched off for the session.
+         """
+         return self._host.add_action(self._info, text, callback, shortcut=shortcut, tip=tip,
+-                                     needs_image=needs_image)
++                                     needs_image=needs_image, name=name)
+ 
++    # -------------------------------------------------------- the image
+     def snapshot(self) -> DisplaySnapshot | None:
+-        """The image on screen (see :class:`DisplaySnapshot`); None when nothing is shown."""
++        """The image on screen as displayed (see :class:`DisplaySnapshot`); None when nothing is shown."""
+         return self._host.snapshot()
+ 
++    def frame(self) -> FrameView | None:
++        """The pixel values on screen (see :class:`FrameView`); None when nothing is shown."""
++        return self._host.frame_view()
++
++    def overlay(self) -> Overlay:
++        """This plugin's drawing layer."""
++        if self._overlay is None:
++            self._overlay = Overlay(self._host, self._info)
++        return self._overlay
++
++    def pick_point(self, callback: Callable[[float, float], None], prompt: str) -> None:
++        """Wait for one left click on the image, then call ``callback(x, y)`` once.
++
++        ``prompt`` is shown over the image meanwhile. Dragging still pans, a
++        click beside the image is ignored and the click does not pin the
++        read-out. Esc, :meth:`cancel_pick`, another pick request or closing the
++        image ends the wait without a call.
++        """
++        self._host.pick_point(self._info, callback, prompt)
++
++    def is_picking(self) -> bool:
++        """True while this plugin waits for a click."""
++        return self._host.is_picking(self._info)
++
++    def cancel_pick(self) -> None:
++        self._host.cancel_pick(self._info)
++
++    # ------------------------------------------------- between plugins
++    def provide(self, name: str, service: Any) -> None:
++        """Offer ``service`` (any object) to plugins that list this one in ``requires``."""
++        self._host.provide(self._info, name, service)
++
++    def service(self, name: str) -> Any:
++        """A service another plugin provided; LookupError when there is none."""
++        return self._host.service(name)
++
++    # ------------------------------------------------------------ other
+     def ask_save_path(self, caption: str, suggested: Path, file_filter: str) -> Path | None:
+         """Ask the user where to save; None when cancelled."""
+         return self._host.ask_save_path(caption, suggested, file_filter)
+diff --git a/src/astroview_lite/plugin_dialogs.py b/src/astroview_lite/plugin_dialogs.py
+new file mode 100644
+index 0000000..d070cdf
+--- /dev/null
++++ b/src/astroview_lite/plugin_dialogs.py
+@@ -0,0 +1,94 @@
++"""Dialog for changing the shortcuts of plugin actions (“插件快捷键…”)."""
++from __future__ import annotations
++
++from PySide6.QtGui import QKeySequence
++from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QGridLayout, QKeySequenceEdit, QLabel,
++                               QMessageBox, QPushButton, QVBoxLayout)
++
++_PORTABLE = QKeySequence.SequenceFormat.PortableText
++_NATIVE = QKeySequence.SequenceFormat.NativeText
++
++
++def _text(sequence: QKeySequence) -> str:
++    return sequence.toString(_PORTABLE)
++
++
++class ShortcutDialog(QDialog):
++    """One row per plugin action: the key, “清除” and “默认”. Changes apply on OK."""
++
++    def __init__(self, host, parent=None):
++        super().__init__(parent)
++        self.host = host
++        self.setWindowTitle("插件快捷键")
++        self.rows: list[tuple[object, QKeySequenceEdit]] = []
++        grid = QGridLayout()
++        grid.setColumnStretch(1, 1)
++        for row, action in enumerate(host.plugin_shortcut_actions()):
++            info = host.get(action.property("pluginId"))
++            label = QLabel(f"{action.text()}  <span style='color:gray'>({info.name if info else ''})</span>")
++            edit = QKeySequenceEdit(action.shortcut())
++            edit.setMaximumSequenceLength(1)
++            edit.setClearButtonEnabled(False)
++            clear = QPushButton("清除")
++            clear.clicked.connect(edit.clear)
++            default = QPushButton("默认")
++            default.setToolTip(f"默认：{QKeySequence(action.property('defaultShortcut') or '').toString(_NATIVE) or '无'}")
++            default.clicked.connect(lambda _=False, e=edit, a=action:
++                                    e.setKeySequence(QKeySequence(a.property("defaultShortcut") or "")))
++            grid.addWidget(label, row, 0)
++            grid.addWidget(edit, row, 1)
++            grid.addWidget(clear, row, 2)
++            grid.addWidget(default, row, 3)
++            self.rows.append((action, edit))
++        note = QLabel("点击输入框后按下新的按键。更改会保存，下次启动仍然有效。")
++        note.setWordWrap(True)
++        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
++        buttons.accepted.connect(self.accept)
++        buttons.rejected.connect(self.reject)
++        layout = QVBoxLayout(self)
++        layout.addLayout(grid)
++        layout.addWidget(note)
++        layout.addWidget(buttons)
++
++    def wanted(self) -> list[tuple[object, str]]:
++        return [(action, _text(edit.keySequence())) for action, edit in self.rows]
++
++    def apply(self) -> str:
++        """Put the chosen keys on the actions; on any problem change nothing and return it."""
++        wanted = self.wanted()
++        seen: dict[str, str] = {}
++        for action, text in wanted:
++            if text and text in seen:
++                key = QKeySequence(text).toString(_NATIVE)
++                return f"快捷键 {key} 同时用于“{seen[text]}”和“{action.text()}”"
++            if text:
++                seen[text] = action.text()
++        changed = [action for action, text in wanted if text != _text(action.shortcut())]
++        settings = self.host.settings
++        before = {action: (_text(action.shortcut()), settings.value(self.host.shortcut_key(action)))
++                  for action in changed}
++        # Free the old keys first, so two actions can swap theirs.
++        for action in changed:
++            action.setShortcut(QKeySequence())
++        for action, text in wanted:
++            if action not in before:
++                continue
++            error = self.host.set_shortcut(action, text)
++            if error:
++                for other in changed:
++                    other.setShortcut(QKeySequence())
++                for other, (old, stored) in before.items():
++                    self.host.apply_shortcut(other, old)
++                    if stored is None:
++                        settings.remove(self.host.shortcut_key(other))
++                    else:
++                        settings.setValue(self.host.shortcut_key(other), stored)
++                return error
++        return ""
++
++    def accept(self) -> None:
++        error = self.apply()
++        if error:
++            QMessageBox.warning(self, "插件快捷键", error)
++            return
++        super().accept()
+diff --git a/src/astroview_lite/plugins.py b/src/astroview_lite/plugins.py
+index 473d845..c3b256c 100644
+--- a/src/astroview_lite/plugins.py
++++ b/src/astroview_lite/plugins.py
+@@ -5,7 +5,9 @@ Plugins are folders with a ``plugin.json`` manifest, looked up in:
+   * ``plugins`` beside the executable (portable build), or in the project
+     folder when running from a source checkout.
+ A folder there means the plugin is on; deleting it turns it off. Starting
+-with ``--safe-mode`` loads none.
++with ``--safe-mode`` loads none. Plugins listed in a manifest's ``requires``
++load first; when one of them is missing or fails, the dependent plugin is not
++loaded either.
+ """
+ from __future__ import annotations
+ 
+@@ -17,19 +19,23 @@ import os
+ from pathlib import Path
+ import re
+ import sys
+-from typing import Callable
++from typing import Any, Callable
+ 
+-from PySide6.QtCore import QObject, QSettings, QTimer
+-from PySide6.QtGui import QAction, QKeySequence
++from PySide6.QtCore import QObject, QPointF, QSettings, QTimer
++from PySide6.QtGui import QAction, QColor, QKeySequence
+ 
+-from .plugin_api import API_VERSION, DisplaySnapshot, PluginContext
++from .canvas import OverlayCircle
++from .plugin_api import API_VERSION, DisplaySnapshot, FrameView, PluginContext
+ 
+ MANIFEST = "plugin.json"
+ PLUGINS_FOLDER = "plugins"
+ ENV_DIRS = "ASTROVIEW_LITE_PLUGINS"
+ MAX_FAILURES = 3  # failed callbacks before a plugin is switched off for the session
+ MODULE_PREFIX = "astroview_lite_plugin_"
++SHORTCUTS_TEXT = "插件快捷键…"
+ _NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
++_PORTABLE = QKeySequence.SequenceFormat.PortableText
++_NATIVE = QKeySequence.SequenceFormat.NativeText
+ 
+ log = logging.getLogger(__name__)
+ 
+@@ -42,6 +48,7 @@ class PluginInfo:
+     version: str = ""
+     module: str = ""
+     api_version: int | None = None
++    requires: list[str] = field(default_factory=list)
+     status: str = "found"  # found, loaded, failed, incompatible, invalid, duplicate, disabled
+     error: str = ""
+     warnings: list[str] = field(default_factory=list)
+@@ -77,6 +84,7 @@ def read_manifest(folder: Path) -> PluginInfo:
+     info.module = str(data.get("module") or info.id)
+     api = data.get("api_version")
+     info.api_version = api if isinstance(api, int) and not isinstance(api, bool) else None
++    requires = data.get("requires", [])
+     if not _NAME.match(info.id) or not _NAME.match(info.module):
+         info.status = "invalid"
+         info.error = "id 和 module 须为小写字母开头，只含小写字母、数字和下划线"
+@@ -85,6 +93,10 @@ def read_manifest(folder: Path) -> PluginInfo:
+     elif info.api_version != API_VERSION:
+         info.status = "incompatible"
+         info.error = f"需要插件 API {info.api_version}，本程序提供 {API_VERSION}"
++    elif not (isinstance(requires, list) and all(isinstance(r, str) and _NAME.match(r) for r in requires)):
++        info.status, info.error = "invalid", "requires 须为插件 id 列表"
++    else:
++        info.requires = list(dict.fromkeys(requires))
+     return info
+ 
+ 
+@@ -131,6 +143,21 @@ def _describe(exc: BaseException) -> str:
+     return f"{type(exc).__name__}: {exc}"
+ 
+ 
++def _frame_identity(frame) -> tuple | None:
++    if frame is None:
++        return None
++    return frame.path, frame.hdu_index, frame.plane, frame.width, frame.height
++
++
++def to_data(frame, u: float, v: float) -> tuple[float, float]:
++    """Canvas image position (top-left origin, pixel i spans [i, i + 1)) to plugin pixel coordinates."""
++    return (u - 0.5, frame.height - v - 0.5) if frame.is_fits else (u - 0.5, v - 0.5)
++
++
++def to_canvas(frame, x: float, y: float) -> tuple[float, float]:
++    return (x + 0.5, frame.height - y - 0.5) if frame.is_fits else (x + 0.5, y + 0.5)
++
++
+ class PluginHost(QObject):
+     """Loads plugins into one window and keeps their failures away from it."""
+ 
+@@ -139,63 +166,125 @@ class PluginHost(QObject):
+         self.window = window
+         self.settings = settings if settings is not None else QSettings()
+         self.plugins: list[PluginInfo] = []
++        self.services: dict[str, tuple[str, Any]] = {}  # name -> (plugin id, object)
++        self.shortcuts_action: QAction | None = None
+         # Replaceable for tests and the packaged smoke test.
+         self.save_dialog: Callable[[str, str, str], str] = self._file_dialog
+-        window.frameChanged.connect(self._refresh_enabled)
++        self._pick: tuple[PluginInfo, Callable[[float, float], None]] | None = None
++        self._overlays: dict[str, list[OverlayCircle]] = {}
++        self._overlay_frame: tuple | None = None
++        window.frameChanged.connect(self._on_frame_changed)
++        window.canvas.picked.connect(self._on_picked)
++        window.canvas.pickCancelled.connect(self._on_pick_cancelled)
+ 
+     # ------------------------------------------------------------ loading
+     def load(self, dirs: list[Path] | None = None) -> list[PluginInfo]:
+-        for info in discover(default_dirs() if dirs is None else dirs):
+-            self.plugins.append(info)
+-            if info.status != "found":
++        found = discover(default_dirs() if dirs is None else dirs)
++        self.plugins.extend(found)
++        for info in found:
++            if info.status not in ("found",):
+                 log.warning("plugin %s not loaded: %s", info.folder, info.error)
+-                continue
+-            try:
+-                info.module_object = _import(info)
+-                register = getattr(info.module_object, "register", None)
+-                if not callable(register):
+-                    raise AttributeError("模块没有 register(context) 函数")
+-                register(PluginContext(self, info))
+-            except Exception as exc:
+-                self._remove_actions(info)
+-                info.status, info.error = "failed", _describe(exc)
+-                log.exception("plugin %s failed to load", info.id)
+-                continue
+-            info.status = "loaded"
++        for info in self._load_order([i for i in found if i.status == "found"]):
++            self._load_one(info)
++        self._add_shortcuts_action()
+         self._refresh_enabled()
+         return self.plugins
+ 
++    def _load_order(self, candidates: list[PluginInfo]) -> list[PluginInfo]:
++        """Dependencies before dependants; plugins in a cycle are marked failed."""
++        by_id = {info.id: info for info in candidates}
++        order: list[PluginInfo] = []
++        state: dict[str, str] = {}  # visiting, done
++
++        def visit(info: PluginInfo, chain: list[str]) -> None:
++            if state.get(info.id) == "done":
++                return
++            if state.get(info.id) == "visiting":
++                cycle = chain[chain.index(info.id):] + [info.id]
++                for plugin_id in cycle[:-1]:
++                    by_id[plugin_id].status = "failed"
++                    by_id[plugin_id].error = "循环依赖：" + " → ".join(cycle)
++                    log.warning("plugin %s not loaded: %s", plugin_id, by_id[plugin_id].error)
++                return
++            state[info.id] = "visiting"
++            for dependency in info.requires:
++                if dependency in by_id:
++                    visit(by_id[dependency], chain + [info.id])
++            state[info.id] = "done"
++            order.append(info)
++
++        for info in candidates:
++            visit(info, [])
++        return order
++
++    def _load_one(self, info: PluginInfo) -> None:
++        if info.status != "found":
++            return
++        for dependency in info.requires:
++            other = self.get(dependency)
++            if other is None:
++                info.status, info.error = "failed", f"缺少依赖插件 {dependency}"
++            elif other.status != "loaded":
++                info.status, info.error = "failed", f"依赖插件 {dependency} 未能加载：{other.error}"
++            if info.status == "failed":
++                log.warning("plugin %s not loaded: %s", info.id, info.error)
++                return
++        try:
++            info.module_object = _import(info)
++            register = getattr(info.module_object, "register", None)
++            if not callable(register):
++                raise AttributeError("模块没有 register(context) 函数")
++            register(PluginContext(self, info))
++        except Exception as exc:
++            self._unload(info)
++            info.status, info.error = "failed", _describe(exc)
++            log.exception("plugin %s failed to load", info.id)
++            return
++        info.status = "loaded"
++        for warning in info.warnings:
++            log.warning("plugin %s: %s", info.id, warning)
++
+     def loaded(self) -> list[str]:
+         return [info.id for info in self.plugins if info.status == "loaded"]
+ 
+     def get(self, plugin_id: str) -> PluginInfo | None:
+-        return next((info for info in self.plugins if info.id == plugin_id), None)
++        return next((info for info in self.plugins if info.id == plugin_id and info.status != "duplicate"), None)
+ 
+     # ------------------------------------------------------ for PluginContext
+     def add_action(self, info: PluginInfo, text: str, callback: Callable[[], None], *,
+-                   shortcut: str = "", tip: str = "", needs_image: bool = False) -> QAction:
++                   shortcut: str = "", tip: str = "", needs_image: bool = False, name: str = "") -> QAction:
+         action = QAction(text, self.window)
+-        action.setToolTip(tip or text)
+         action.setProperty("needsImage", bool(needs_image))
+-        if shortcut:
+-            sequence = QKeySequence(shortcut)
+-            if sequence.isEmpty():
+-                info.warnings.append(f"无法识别的快捷键 {shortcut!r}，已忽略")
+-            elif sequence.toString() in self._used_shortcuts():
+-                info.warnings.append(f"快捷键 {sequence.toString()} 已被占用，已忽略")
+-            else:
+-                action.setShortcut(sequence)
++        action.setProperty("pluginId", info.id)
++        action.setProperty("actionName", name or text)
++        action.setProperty("defaultShortcut", QKeySequence(shortcut).toString(_PORTABLE) if shortcut else "")
++        action.setProperty("tip", tip or text)
++        stored = self.settings.value(self.shortcut_key(action))
++        wanted = shortcut if stored is None else str(stored)
++        error = self.apply_shortcut(action, wanted)
++        if error:
++            info.warnings.append(error)
+         action.triggered.connect(lambda _=False: self._call(info, callback))
+         self.window.addAction(action)  # the shortcut works anywhere in the window
+         self.window.plugin_actions.append(action)
+         info.actions.append(action)
+-        for warning in info.warnings:
+-            log.warning("plugin %s: %s", info.id, warning)
+         return action
+ 
+     def snapshot(self) -> DisplaySnapshot | None:
+         return self.window.display_snapshot()
+ 
++    def frame_view(self) -> FrameView | None:
++        frame = self.window.frame
++        if frame is None:
++            return None
++        data = None
++        if frame.is_fits and frame.data is not None:
++            data = frame.data.view()
++            data.flags.writeable = False
++        return FrameView(path=frame.path, kind=frame.kind, width=frame.width, height=frame.height,
++                         data=data, hdu=frame.hdu_index if frame.is_fits else None, plane=frame.plane,
++                         unit=frame.unit, wcs=frame.wcs)
++
+     def ask_save_path(self, caption: str, suggested: Path, file_filter: str) -> Path | None:
+         chosen = self.save_dialog(caption, str(suggested), file_filter)
+         return Path(chosen) if chosen else None
+@@ -203,6 +292,130 @@ class PluginHost(QObject):
+     def toast(self, text: str) -> None:
+         self.window.canvas.show_toast(text, 2500)
+ 
++    def provide(self, info: PluginInfo, name: str, service: Any) -> None:
++        owner = self.services.get(name)
++        if owner is not None and owner[0] != info.id:
++            raise ValueError(f"服务“{name}”已由插件 {owner[0]} 提供")
++        self.services[name] = (info.id, service)
++
++    def service(self, name: str) -> Any:
++        if name not in self.services:
++            raise LookupError(f"没有名为“{name}”的服务；提供它的插件须已启用，并写在 requires 中")
++        return self.services[name][1]
++
++    # ------------------------------------------------------------ picking
++    def pick_point(self, info: PluginInfo, callback: Callable[[float, float], None], prompt: str) -> None:
++        self.window.canvas.begin_pick(prompt)  # cancels a running pick, which clears self._pick
++        self._pick = (info, callback)
++
++    def is_picking(self, info: PluginInfo) -> bool:
++        return self._pick is not None and self._pick[0] is info
++
++    def cancel_pick(self, info: PluginInfo) -> None:
++        if self.is_picking(info):
++            self.window.canvas.cancel_pick()
++
++    def _on_picked(self, point: QPointF) -> None:
++        pick, self._pick = self._pick, None
++        frame = self.window.frame
++        if pick is None or frame is None or not (0 <= point.x() < frame.width and 0 <= point.y() < frame.height):
++            return
++        info, callback = pick
++        x, y = to_data(frame, point.x(), point.y())
++        self._call(info, lambda: callback(x, y))
++
++    def _on_pick_cancelled(self) -> None:
++        self._pick = None
++
++    # ----------------------------------------------------------- overlays
++    def overlay_add_circle(self, info: PluginInfo, x: float, y: float, radius: float,
++                           color: QColor, width: float) -> None:
++        frame = self.window.frame
++        if frame is None:
++            raise RuntimeError("没有显示中的图像")
++        identity = _frame_identity(frame)
++        if identity != self._overlay_frame:
++            self._clear_overlays()
++            self._overlay_frame = identity
++        u, v = to_canvas(frame, x, y)
++        shapes = self._overlays.setdefault(info.id, [])
++        shapes.append(OverlayCircle(u, v, float(radius), QColor(color), float(width)))
++        self.window.canvas.set_overlay(info.id, shapes)
++
++    def overlay_clear(self, info: PluginInfo) -> None:
++        self._overlays.pop(info.id, None)
++        self.window.canvas.set_overlay(info.id, [])
++
++    def overlay_count(self, info: PluginInfo) -> int:
++        return len(self._overlays.get(info.id, []))
++
++    def _clear_overlays(self) -> None:
++        for plugin_id in list(self._overlays):
++            self.window.canvas.set_overlay(plugin_id, [])
++        self._overlays.clear()
++
++    # ---------------------------------------------------------- shortcuts
++    def shortcut_key(self, action: QAction) -> str:
++        return f"plugins/{action.property('pluginId')}/shortcuts/{action.property('actionName')}"
++
++    def plugin_shortcut_actions(self) -> list[QAction]:
++        """Plugin actions whose shortcut the user may change."""
++        return [action for info in self.plugins if info.status in ("loaded", "disabled")
++                for action in info.actions]
++
++    def shortcut_owner(self, sequence: QKeySequence, exclude: QAction | None = None) -> str:
++        """The name of the action using ``sequence`` in this window, or ""."""
++        text = sequence.toString(_PORTABLE)
++        for action in self.window.actions():
++            if action is exclude:
++                continue
++            if any(s.toString(_PORTABLE) == text for s in action.shortcuts()):
++                return action.text().strip("‹› ") or action.toolTip()
++        return ""
++
++    def apply_shortcut(self, action: QAction, text: str) -> str:
++        """Put ``text`` ("" for none) on ``action``; an error message instead when it cannot be used."""
++        sequence = QKeySequence(text) if text else QKeySequence()
++        if text and sequence.isEmpty():
++            return f"无法识别的快捷键 {text!r}，已忽略"
++        if not sequence.isEmpty():
++            owner = self.shortcut_owner(sequence, exclude=action)
++            if owner:
++                return f"快捷键 {sequence.toString(_NATIVE)} 已被“{owner}”占用，已忽略"
++        action.setShortcut(sequence)
++        tip = action.property("tip") or action.text()
++        action.setToolTip(f"{tip}  ({sequence.toString(_NATIVE)})" if not sequence.isEmpty() else tip)
++        return ""
++
++    def set_shortcut(self, action: QAction, text: str) -> str:
++        """Change a plugin action's shortcut and remember it; returns an error message or ""."""
++        portable = QKeySequence(text).toString(_PORTABLE) if text else ""
++        error = self.apply_shortcut(action, portable)
++        if error:
++            return error
++        if portable == (action.property("defaultShortcut") or ""):
++            self.settings.remove(self.shortcut_key(action))
++        else:
++            self.settings.setValue(self.shortcut_key(action), portable)
++        return ""
++
++    def reset_shortcut(self, action: QAction) -> str:
++        return self.set_shortcut(action, action.property("defaultShortcut") or "")
++
++    def _add_shortcuts_action(self) -> None:
++        if self.shortcuts_action is not None or not self.plugin_shortcut_actions():
++            return
++        action = QAction(SHORTCUTS_TEXT, self.window)
++        action.setToolTip("更改插件功能的快捷键")
++        action.triggered.connect(self.edit_shortcuts)
++        self.window.addAction(action)
++        self.window.plugin_actions.append(action)
++        self.shortcuts_action = action
++
++    def edit_shortcuts(self) -> None:
++        from .plugin_dialogs import ShortcutDialog
++        ShortcutDialog(self, self.window).exec()
++
+     # ------------------------------------------------------------ guarding
+     def _call(self, info: PluginInfo, callback: Callable[[], None]) -> None:
+         if info.status != "loaded":
+@@ -217,20 +430,31 @@ class PluginHost(QObject):
+                 info.status = "disabled"
+                 for action in info.actions:
+                     action.setEnabled(False)
++                if self._pick is not None and self._pick[0] is info:
++                    self.window.canvas.cancel_pick()
+                 self.toast(f"插件“{info.name}”多次出错，本次运行中已停用")
+             else:
+                 self.toast(f"插件“{info.name}”出错：{exc}")
+ 
+-    def _remove_actions(self, info: PluginInfo) -> None:
++    def _unload(self, info: PluginInfo) -> None:
++        """Undo what a plugin did before its registration failed."""
+         for action in info.actions:
+             self.window.removeAction(action)
+             if action in self.window.plugin_actions:
+                 self.window.plugin_actions.remove(action)
+             action.deleteLater()
+         info.actions.clear()
+-
+-    def _used_shortcuts(self) -> set[str]:
+-        return {sequence.toString() for action in self.window.actions() for sequence in action.shortcuts()}
++        for name in [n for n, (owner, _) in self.services.items() if owner == info.id]:
++            del self.services[name]
++        if self._pick is not None and self._pick[0] is info:
++            self.window.canvas.cancel_pick()
++        self.overlay_clear(info)
++
++    def _on_frame_changed(self) -> None:
++        if _frame_identity(self.window.frame) != self._overlay_frame:
++            self._clear_overlays()
++            self._overlay_frame = None
++        self._refresh_enabled()
+ 
+     def _refresh_enabled(self) -> None:
+         has_image = self.window.canvas.has_image()
+diff --git a/tests/test_plugins.py b/tests/test_plugins.py
+index 0f88a50..383d9fb 100644
+--- a/tests/test_plugins.py
++++ b/tests/test_plugins.py
+@@ -1,4 +1,5 @@
+-"""Plugin host: discovery, loading, guarding, menu hooks, safe mode (experimental API)."""
++"""Plugin host: discovery, dependencies, loading, guarding, menu hooks, picking, overlays,
++shortcuts, safe mode (experimental API)."""
+ import json
+ from pathlib import Path
+ import tempfile
+@@ -6,19 +7,37 @@ import textwrap
+ import unittest
+ from unittest import mock
+ 
++from astropy.io import fits
+ import numpy as np
+ 
+ from helpers import application, wait_for
+ from astroview_lite import app as app_module
+ from astroview_lite import plugins as plugins_module
+ from astroview_lite.plugin_api import API_VERSION
+-from astroview_lite.plugins import MAX_FAILURES, PluginHost, discover
++from astroview_lite.plugins import MAX_FAILURES, SHORTCUTS_TEXT, PluginHost, discover
+ from astroview_lite.window import MainWindow
+ 
+ LOGGER = "astroview_lite.plugins"
+ application()
+-from PySide6.QtCore import QPoint, QSettings  # noqa: E402
+-from PySide6.QtGui import QImage  # noqa: E402
++from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt  # noqa: E402
++from PySide6.QtGui import QImage, QKeySequence, QMouseEvent  # noqa: E402
++from PySide6.QtWidgets import QApplication  # noqa: E402
++
++PRESS, MOVE, RELEASE = QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease
++
++
++def mouse(widget, kind, point: QPointF) -> None:
++    left = Qt.MouseButton.LeftButton
++    button = Qt.MouseButton.NoButton if kind == MOVE else left
++    buttons = Qt.MouseButton.NoButton if kind == RELEASE else left
++    event = QMouseEvent(kind, QPointF(point), QPointF(widget.mapToGlobal(QPointF(point).toPoint())),
++                        button, buttons, Qt.KeyboardModifier.NoModifier)
++    QApplication.sendEvent(widget, event)
++
++
++def click(widget, point: QPointF) -> None:
++    mouse(widget, PRESS, point)
++    mouse(widget, RELEASE, point)
+ 
+ 
+ def write_plugin(root: Path, folder: str, code: str = "def register(context):\n    pass\n",
+@@ -94,10 +113,11 @@ class HostTests(unittest.TestCase):
+         """)
+         with self.assertLogs(LOGGER, "WARNING") as logs:
+             self.host.load([self.plugins])
+-        self.assertTrue(any("已被占用" in line for line in logs.output))
++        self.assertTrue(any("占用" in line for line in logs.output))
+         info = self.host.get("hello")
+         self.assertEqual(info.status, "loaded")
+-        hello, grabber = self.window.plugin_actions
++        hello, grabber = info.actions
++        self.assertEqual([a.text() for a in self.window.plugin_actions], ["打招呼", "抢快捷键", SHORTCUTS_TEXT])
+         self.assertEqual(hello.shortcut().toString(), "Ctrl+Shift+J")
+         self.assertTrue(grabber.shortcut().isEmpty())  # S belongs to the stretch
+         self.assertEqual(len(info.warnings), 1)
+@@ -151,7 +171,7 @@ class HostTests(unittest.TestCase):
+                 context.add_action("不要图", lambda: None)
+         """)
+         self.host.load([self.plugins])
+-        needy, plain = self.window.plugin_actions
++        needy, plain = self.host.get("needy").actions
+         self.assertFalse(needy.isEnabled())
+         self.assertTrue(plain.isEnabled())
+         self.open_image()
+@@ -167,6 +187,380 @@ class HostTests(unittest.TestCase):
+         self.assertEqual(self.settings.value("plugins/memo/folder"), "C:/x")
+         self.assertEqual(self.window.plugin_actions[0].text(), "C:/x")
+ 
++    def test_no_shortcut_entry_without_plugin_actions(self):
++        write_plugin(self.plugins, "quiet")
++        self.host.load([self.plugins])
++        self.assertEqual(self.window.plugin_actions, [])
++        self.assertIsNone(self.host.shortcuts_action)
++
++
++class DependencyTests(unittest.TestCase):
++    """requires: load order, services, and what happens when a dependency is missing or fails."""
++
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.dir = Path(self._tmp.name)
++        self.settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
++        self.window = MainWindow(self.settings)
++        self.host = PluginHost(self.window, self.settings)
++        self.plugins = self.dir / "plugins"
++
++    def tearDown(self):
++        self.window.close()
++        self._tmp.cleanup()
++
++    def test_base_loads_first_and_provides_a_service(self):
++        # "app" sorts before "zbase" but needs it.
++        write_plugin(self.plugins, "app", """
++            got = []
++            def register(context):
++                got.append(context.service("lib")["answer"])
++        """, requires=["zbase"])
++        write_plugin(self.plugins, "zbase", """
++            def register(context):
++                context.provide("lib", {"answer": 42})
++        """)
++        self.host.load([self.plugins])
++        self.assertEqual(self.host.loaded(), ["app", "zbase"])
++        self.assertEqual(self.host.get("app").module_object.got, [42])
++        self.assertEqual(self.host.get("zbase").actions, [])
++
++    def test_missing_failed_and_circular_dependencies(self):
++        write_plugin(self.plugins, "lonely", requires=["absent"])
++        write_plugin(self.plugins, "ping", requires=["pong"])
++        write_plugin(self.plugins, "pong", requires=["ping"])
++        write_plugin(self.plugins, "shaky", """
++            def register(context):
++                context.provide("lib", object())
++                raise ImportError("no library")
++        """)
++        write_plugin(self.plugins, "user", """
++            def register(context):
++                context.service("lib")
++        """, requires=["shaky"])
++        write_plugin(self.plugins, "guesser", """
++            def register(context):
++                context.service("lib")
++        """)
++        write_plugin(self.plugins, "bad_requires", requires="shaky")
++        with self.assertLogs(LOGGER, "WARNING"):
++            self.host.load([self.plugins])
++        status = {p.id: (p.status, p.error) for p in self.host.plugins}
++        self.assertEqual(status["lonely"], ("failed", "缺少依赖插件 absent"))
++        self.assertEqual(status["ping"][0], "failed")
++        self.assertIn("循环依赖", status["ping"][1])
++        self.assertEqual(status["pong"][0], "failed")
++        self.assertEqual(status["shaky"][0], "failed")
++        self.assertEqual(status["user"][0], "failed")
++        self.assertIn("依赖插件 shaky 未能加载", status["user"][1])
++        self.assertEqual(status["guesser"][0], "failed")  # no requires: nothing to rely on
++        self.assertIn("LookupError", status["guesser"][1])
++        self.assertEqual(status["bad_requires"][0], "invalid")
++        self.assertEqual(self.host.services, {})  # the failed plugin's service was withdrawn
++
++    def test_a_service_name_belongs_to_one_plugin(self):
++        write_plugin(self.plugins, "first", """
++            def register(context):
++                context.provide("lib", 1)
++                context.provide("lib", 2)  # its own: replaced
++        """)
++        write_plugin(self.plugins, "second", """
++            def register(context):
++                context.provide("lib", 3)
++        """)
++        with self.assertLogs(LOGGER, "ERROR"):
++            self.host.load([self.plugins])
++        self.assertEqual(self.host.service("lib"), 2)
++        self.assertIn("已由插件 first 提供", self.host.get("second").error)
++
++
++class ImageAccessTests(unittest.TestCase):
++    """frame(), pick_point() and overlays, through the window."""
++
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.dir = Path(self._tmp.name)
++        self.settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
++        self.window = MainWindow(self.settings)
++        self.window.resize(600, 400)
++        self.window.show()
++        self.host = PluginHost(self.window, self.settings)
++        self.canvas = self.window.canvas
++        write_plugin(self.dir / "plugins", "probe", """
++            got = []
++            frames = []
++            def register(context):
++                global ctx
++                ctx = context
++                context.add_action("看图", lambda: frames.append(context.frame()))
++                context.add_action("取点", lambda: context.pick_point(lambda x, y: got.append((x, y)), "单击"))
++        """)
++        self.host.load([self.dir / "plugins"])
++        self.probe = self.host.get("probe").module_object
++        self.look, self.pick = self.host.get("probe").actions
++
++    def tearDown(self):
++        self.window.close()
++        self._tmp.cleanup()
++
++    def open(self, path):
++        self.window.open_paths([path])
++        self.assertTrue(wait_for(self.window.frameChanged), "load timed out")
++
++    def open_fits(self, data, name="img.fits"):
++        path = self.dir / name
++        fits.PrimaryHDU(np.asarray(data)).writeto(path)
++        self.open(path)
++        return path
++
++    def open_png(self, width=4, height=3):
++        image = QImage(width, height, QImage.Format.Format_RGB32)
++        image.fill(0xFF000000)
++        path = self.dir / "img.png"
++        image.save(str(path))
++        self.open(path)
++        return path
++
++    def at(self, u, v):
++        """Widget position of canvas image position (u, v)."""
++        return self.canvas.image_to_widget(QPointF(u, v))
++
++    def test_frame_is_a_read_only_view_in_file_row_order(self):
++        data = np.arange(12, dtype=np.float32).reshape(3, 4)
++        path = self.open_fits(data)
++        self.look.trigger()
++        frame = self.probe.frames[-1]
++        self.assertEqual((frame.path, frame.kind, frame.width, frame.height, frame.hdu, frame.plane),
++                         (path, "fits", 4, 3, 0, 0))
++        np.testing.assert_array_equal(frame.data, data)
++        with self.assertRaises(ValueError):
++            frame.data[0, 0] = 99
++        self.assertTrue(self.window.frame.data.flags.writeable)  # only the plugin's view is locked
++        self.open_png()
++        self.look.trigger()
++        frame = self.probe.frames[-1]
++        self.assertEqual((frame.kind, frame.data, frame.hdu), ("raster", None, None))
++
++    def test_pick_reports_fits_pixel_coordinates_once(self):
++        self.open_fits(np.arange(12, dtype=np.float32).reshape(3, 4))
++        self.pick.trigger()
++        self.assertTrue(self.probe.ctx.is_picking())
++        self.assertEqual(self.canvas.pick_prompt(), "单击")
++        click(self.canvas, self.at(1.3, 0.6))  # top row on screen = last FITS row
++        self.assertEqual(len(self.probe.got), 1)
++        x, y = self.probe.got[0]
++        self.assertAlmostEqual(x, 0.8, places=6)
++        self.assertAlmostEqual(y, 1.9, places=6)
++        self.assertEqual(self.window.frame.data[round(y), round(x)], 9)
++        self.assertFalse(self.probe.ctx.is_picking())
++        self.assertFalse(self.canvas._click_timer.isActive())  # the click does not pin the read-out
++        click(self.canvas, self.at(2.5, 1.5))  # a later click is an ordinary click
++        self.assertEqual(len(self.probe.got), 1)
++
++    def test_pick_on_ordinary_image_and_cancel(self):
++        self.open_png()
++        self.pick.trigger()
++        self.probe.ctx.cancel_pick()
++        self.assertFalse(self.canvas.is_picking())
++        click(self.canvas, self.at(1.5, 1.5))
++        self.assertEqual(self.probe.got, [])
++        self.pick.trigger()
++        self.canvas.cancel_pick()  # what Esc does
++        self.assertFalse(self.probe.ctx.is_picking())
++        self.pick.trigger()
++        click(self.canvas, self.at(3.9, 0.2))
++        self.assertEqual(len(self.probe.got), 1)
++        self.assertAlmostEqual(self.probe.got[0][0], 3.4, places=6)
++        self.assertAlmostEqual(self.probe.got[0][1], -0.3, places=6)
++
++    def test_overlay_follows_the_image(self):
++        self.open_fits(np.zeros((30, 40), np.float32))
++        overlay = self.probe.ctx.overlay()
++        overlay.add_circle(10, 5, 4)
++        circle, = self.canvas.overlay("probe")
++        self.assertEqual((circle.x, circle.y, circle.radius), (10.5, 24.5, 4.0))
++        self.assertEqual(circle.color.name(), "#33dd55")
++        # Drawn there: a green pixel on the circle, none at its centre.
++        image = self.canvas.grab().toImage()
++        scale = self.canvas.zoom() / self.canvas.devicePixelRatioF()
++        centre = self.at(10.5, 24.5)
++
++        def green_near(px, py):
++            for dx in range(-2, 3):
++                for dy in range(-2, 3):
++                    c = image.pixelColor(round(px) + dx, round(py) + dy)
++                    if c.green() > 150 and c.red() < 120:
++                        return True
++            return False
++
++        self.assertTrue(green_near(centre.x() + 4 * scale, centre.y()))
++        self.assertFalse(green_near(centre.x(), centre.y()))
++        # Kept while the display settings change, removed with the image.
++        self.window.stretch_combo.setCurrentIndex(self.window.stretch_combo.findData("sqrt"))
++        self.assertTrue(wait_for(self.window.frameChanged))
++        self.assertEqual(overlay.count(), 1)
++        self.assertEqual(len(self.canvas.overlay("probe")), 1)
++        self.open_png()
++        self.assertEqual(overlay.count(), 0)
++        self.assertEqual(self.canvas.overlay("probe"), [])
++        overlay.add_circle(1, 2, 1)
++        circle, = self.canvas.overlay("probe")
++        self.assertEqual((circle.x, circle.y), (1.5, 2.5))
++        overlay.clear()
++        self.assertEqual(self.canvas.overlay("probe"), [])
++
++    def test_overlay_needs_an_image(self):
++        with self.assertRaises(RuntimeError):
++            self.probe.ctx.overlay().add_circle(1, 1, 1)
++
++
++class ShortcutTests(unittest.TestCase):
++    """Default shortcuts, the user's changes and the “插件快捷键…” dialog."""
++
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.dir = Path(self._tmp.name)
++        self.settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
++        self.windows = []
++        write_plugin(self.dir / "plugins", "keys", """
++            def register(context):
++                context.add_action("甲", lambda: None, shortcut="Ctrl+Shift+J", name="a")
++                context.add_action("乙", lambda: None, shortcut="Ctrl+Shift+K", name="b")
++        """)
++        self.host, self.a, self.b = self.start()
++
++    def tearDown(self):
++        for window in self.windows:
++            window.close()
++        self._tmp.cleanup()
++
++    def start(self):
++        window = MainWindow(self.settings)
++        self.windows.append(window)
++        host = PluginHost(window, self.settings)
++        host.load([self.dir / "plugins"])
++        return (host, *host.get("keys").actions)
++
++    @staticmethod
++    def key(action):
++        return action.shortcut().toString()
++
++    def test_change_is_remembered_and_reset(self):
++        self.assertEqual(self.host.set_shortcut(self.a, "Ctrl+Alt+M"), "")
++        self.assertEqual(self.key(self.a), "Ctrl+Alt+M")
++        self.assertEqual(self.settings.value("plugins/keys/shortcuts/a"), "Ctrl+Alt+M")
++        self.assertEqual(self.host.set_shortcut(self.b, ""), "")  # no shortcut at all
++        _host, a, b = self.start()  # next start
++        self.assertEqual((self.key(a), self.key(b)), ("Ctrl+Alt+M", ""))
++        self.assertEqual(self.host.reset_shortcut(self.a), "")
++        self.assertEqual(self.key(self.a), "Ctrl+Shift+J")
++        self.assertIsNone(self.settings.value("plugins/keys/shortcuts/a"))
++
++    def test_taken_keys_are_refused(self):
++        error = self.host.set_shortcut(self.a, "S")  # the stretch
++        self.assertIn("占用", error)
++        self.assertEqual(self.key(self.a), "Ctrl+Shift+J")
++        self.assertIn("“乙”", self.host.set_shortcut(self.a, "Ctrl+Shift+K"))
++        self.assertIsNone(self.settings.value("plugins/keys/shortcuts/a"))
++        # A remembered key that is taken by now is dropped with a warning.
++        self.settings.setValue("plugins/keys/shortcuts/a", "S")
++        with self.assertLogs(LOGGER, "WARNING"):
++            _host, a, _b = self.start()
++        self.assertEqual(self.key(a), "")
++
++    def test_dialog_swaps_and_rolls_back(self):
++        from astroview_lite.plugin_dialogs import ShortcutDialog
++        dialog = ShortcutDialog(self.host, self.host.window)
++        (_, edit_a), (_, edit_b) = dialog.rows[:2]
++        edit_a.setKeySequence(QKeySequence("Ctrl+Shift+K"))
++        edit_b.setKeySequence(QKeySequence("Ctrl+Shift+J"))
++        self.assertEqual(dialog.apply(), "")
++        self.assertEqual((self.key(self.a), self.key(self.b)), ("Ctrl+Shift+K", "Ctrl+Shift+J"))
++        self.assertEqual(self.settings.value("plugins/keys/shortcuts/b"), "Ctrl+Shift+J")
++        dialog = ShortcutDialog(self.host, self.host.window)
++        (_, edit_a), (_, edit_b) = dialog.rows[:2]
++        edit_a.setKeySequence(QKeySequence("F9"))
++        edit_b.setKeySequence(QKeySequence("F9"))
++        self.assertIn("同时用于", dialog.apply())
++        edit_a.setKeySequence(QKeySequence("F9"))
++        edit_b.setKeySequence(QKeySequence("S"))
++        self.assertIn("占用", dialog.apply())
++        # Nothing changed, not even half of it.
++        self.assertEqual((self.key(self.a), self.key(self.b)), ("Ctrl+Shift+K", "Ctrl+Shift+J"))
++        self.assertEqual(self.settings.value("plugins/keys/shortcuts/a"), "Ctrl+Shift+K")
++        dialog.close()
++
++    def test_dialog_lists_every_plugin_action(self):
++        from astroview_lite.plugin_dialogs import ShortcutDialog
++        self.assertEqual(self.host.shortcuts_action.text(), SHORTCUTS_TEXT)
++        self.assertIn(self.host.shortcuts_action, self.host.window.plugin_actions)
++        dialog = ShortcutDialog(self.host, self.host.window)
++        self.assertEqual([action for action, _edit in dialog.rows], [self.a, self.b])
++        dialog.close()
++
++
++class CanvasPickTests(unittest.TestCase):
++    """ImageCanvas pick mode on its own."""
++
++    def setUp(self):
++        from astroview_lite.canvas import ImageCanvas
++        self.canvas = ImageCanvas()
++        self.canvas.resize(300, 300)
++        self.canvas.show()
++        image = QImage(30, 20, QImage.Format.Format_RGB32)
++        image.fill(0xFF000000)
++        self.canvas.set_levels([image])  # 10 logical pixels per image pixel, 50 px bands above and below
++        self.picked, self.clicked, self.cancelled = [], [], []
++        self.canvas.picked.connect(self.picked.append)
++        self.canvas.clicked.connect(self.clicked.append)
++        self.canvas.pickCancelled.connect(lambda: self.cancelled.append(True))
++
++    def tearDown(self):
++        self.canvas.close()
++
++    def test_one_click_is_picked(self):
++        self.canvas.begin_pick("单击目标")
++        click(self.canvas, QPointF(55, 125))
++        self.assertEqual(len(self.picked), 1)
++        self.assertAlmostEqual(self.picked[0].x(), 5.5)
++        self.assertAlmostEqual(self.picked[0].y(), 7.5)
++        self.assertFalse(self.canvas.is_picking())
++        self.assertEqual(self.cancelled, [])
++        self.assertFalse(self.canvas._click_timer.isActive())  # no ordinary click follows
++        self.assertEqual(self.clicked, [])
++
++    def test_double_click_after_pick_keeps_the_zoom(self):
++        self.canvas.begin_pick("单击目标")
++        point = QPointF(55, 125)
++        click(self.canvas, point)
++        event = QMouseEvent(QEvent.Type.MouseButtonDblClick, point,
++                            QPointF(self.canvas.mapToGlobal(point.toPoint())), Qt.MouseButton.LeftButton,
++                            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
++        QApplication.sendEvent(self.canvas, event)
++        mouse(self.canvas, RELEASE, point)
++        self.assertTrue(self.canvas.is_fit())
++        self.assertEqual(len(self.picked), 1)
++
++    def test_drag_and_clicks_beside_the_image_keep_waiting(self):
++        self.canvas.begin_pick("单击目标")
++        mouse(self.canvas, PRESS, QPointF(100, 150))
++        mouse(self.canvas, MOVE, QPointF(130, 150))
++        mouse(self.canvas, RELEASE, QPointF(130, 150))
++        click(self.canvas, QPointF(150, 20))  # in the band above the image
++        self.assertEqual(self.picked, [])
++        self.assertTrue(self.canvas.is_picking())
++
++    def test_cancel(self):
++        self.canvas.begin_pick("一")
++        self.canvas.begin_pick("二")  # replaces the first wait
++        self.assertEqual((self.cancelled, self.canvas.pick_prompt()), ([True], "二"))
++        self.assertTrue(self.canvas.cancel_pick())
++        self.assertFalse(self.canvas.cancel_pick())
++        self.canvas.begin_pick("三")
++        self.canvas.set_message("没有图像")
++        self.assertFalse(self.canvas.is_picking())
++        self.assertEqual(len(self.cancelled), 3)
++
+ 
+ class StartupTests(unittest.TestCase):
+     """main(): --safe-mode opens its own window and loads no plugins."""
+diff --git a/tests/test_png_export.py b/tests/test_png_export.py
+index 31278df..535d6a1 100644
+--- a/tests/test_png_export.py
++++ b/tests/test_png_export.py
+@@ -38,9 +38,9 @@ class PngExportTests(unittest.TestCase):
+         self.window.show()
+         self.host = PluginHost(self.window, self.settings)
+         self.host.load([EXAMPLES])
+-        self.assertEqual(self.host.loaded(), ["png_export"])
++        self.assertIn("png_export", self.host.loaded())
+         self.plugin = self.host.get("png_export").module_object
+-        self.action = self.window.plugin_actions[0]
++        self.action, = self.host.get("png_export").actions
+         self.chosen: list[str] = []
+         self.out = self.dir / "out" / "export.png"
+         self.out.parent.mkdir()
+diff --git a/tests/test_sep_plugins.py b/tests/test_sep_plugins.py
+new file mode 100644
+index 0000000..863fdb9
+--- /dev/null
++++ b/tests/test_sep_plugins.py
+@@ -0,0 +1,192 @@
++"""The SEP example plugins: sep_base (provides SEP) and sep_centroid (Q, click, green circle)."""
++import importlib.util
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest import mock
++
++from astropy.io import fits
++import numpy as np
++
++from helpers import application, wait_for
++from astroview_lite.plugins import PluginHost
++from astroview_lite.window import MainWindow
++
++application()
++from PySide6.QtCore import QEvent, QPointF, QSettings, Qt  # noqa: E402
++from PySide6.QtGui import QImage, QMouseEvent  # noqa: E402
++from PySide6.QtWidgets import QApplication  # noqa: E402
++
++try:
++    import sep
++except ImportError:  # the core viewer does not need it
++    sep = None
++
++EXAMPLES = Path(__file__).resolve().parents[1] / "plugin-examples"
++LOGGER = "astroview_lite.plugins"
++
++
++def load_example(name):
++    spec = importlib.util.spec_from_file_location(f"example_{name}", EXAMPLES / name / f"{name}.py")
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def star(shape, x, y, sigma, flux=5000.0, background=100.0, noise=2.0, seed=1):
++    """Gaussian star centred on zero-based pixel position (x, y), plus noise."""
++    yy, xx = np.mgrid[:shape[0], :shape[1]]
++    image = background + flux / (2 * np.pi * sigma ** 2) * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2))
++    return (image + np.random.default_rng(seed).normal(0, noise, shape)).astype(np.float32)
++
++
++def click(widget, point: QPointF) -> None:
++    left = Qt.MouseButton.LeftButton
++    for kind, buttons in ((QEvent.Type.MouseButtonPress, left), (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
++        event = QMouseEvent(kind, QPointF(point), QPointF(widget.mapToGlobal(point.toPoint())), left, buttons,
++                            Qt.KeyboardModifier.NoModifier)
++        QApplication.sendEvent(widget, event)
++
++
++@unittest.skipIf(sep is None, "sep is not installed")
++class MeasureTests(unittest.TestCase):
++    """sep_centroid.measure() on synthetic stars."""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.measure = staticmethod(load_example("sep_centroid").measure)
++
++    def test_centroid_is_found_from_an_offset_click(self):
++        rng = np.random.default_rng(7)
++        for sigma in (1.2, 2.5):
++            for seed in range(10):
++                x, y = 50 + rng.uniform(-0.5, 0.5), 40 + rng.uniform(-0.5, 0.5)
++                data = star((80, 100), x, y, sigma, seed=seed)
++                cx, cy, r50 = self.measure(sep, data, x + 2.0, y - 1.5)
++                self.assertLess(np.hypot(cx - x, cy - y), 0.05, (sigma, seed))
++                self.assertAlmostEqual(r50, 1.1774 * sigma, delta=0.1 * 1.1774 * sigma)
++
++    def test_circle_grows_with_the_star(self):
++        small = self.measure(sep, star((80, 80), 40.2, 39.7, 1.2), 40, 40)[2]
++        large = self.measure(sep, star((80, 80), 40.2, 39.7, 2.5), 40, 40)[2]
++        self.assertAlmostEqual(large / small, 2.5 / 1.2, delta=0.25)
++        big = self.measure(sep, star((200, 200), 100.2, 99.6, 9.0, flux=2e5), 103, 98)  # needs the large cutout
++        self.assertLess(np.hypot(big[0] - 100.2, big[1] - 99.6), 0.1)
++        self.assertAlmostEqual(big[2], 1.1774 * 9.0, delta=1.0)
++
++    def test_awkward_data(self):
++        data = star((60, 60), 30.3, 29.7, 2.0)
++        data[25:27, 20:40] = np.nan  # blank pixels next to the star
++        cx, cy, _ = self.measure(sep, data, 31, 29)
++        self.assertLess(np.hypot(cx - 30.3, cy - 29.7), 0.1)
++        for converted in (data.astype(">f8"), star((60, 60), 30.3, 29.7, 2.0).astype(np.int16),
++                          star((60, 60), 30.3, 29.7, 2.0, noise=0.0)):
++            cx, cy, _ = self.measure(sep, converted, 31, 29)
++            self.assertLess(np.hypot(cx - 30.3, cy - 29.7), 0.1)
++        cx, cy, _ = self.measure(sep, star((60, 60), 1.2, 30.4, 1.5), 1, 30)  # cut by the edge
++        self.assertLess(np.hypot(cx - 1.2, cy - 30.4), 0.5)
++
++    def test_nothing_there(self):
++        self.assertIsNone(self.measure(sep, star((60, 60), 30, 30, 2.0, flux=0.0), 30, 30))
++        self.assertIsNone(self.measure(sep, star((80, 80), 40, 40, 1.5), 40, 25))  # 15 px away
++        self.assertIsNone(self.measure(sep, np.full((60, 60), np.nan, np.float32), 30, 30))
++        self.assertIsNone(self.measure(sep, np.zeros((3, 60), np.float32), 30, 1))
++
++
++@unittest.skipIf(sep is None, "sep is not installed")
++class CentroidPluginTests(unittest.TestCase):
++    """Both plugins loaded into a window from plugin-examples."""
++
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.dir = Path(self._tmp.name)
++        self.settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
++        self.window = MainWindow(self.settings)
++        self.window.resize(700, 500)
++        self.window.show()
++        self.canvas = self.window.canvas
++        self.host = PluginHost(self.window, self.settings)
++        self.host.load([EXAMPLES])
++        self.measure_action, self.clear_action = self.host.get("sep_centroid").actions
++
++    def tearDown(self):
++        self.window.close()
++        self._tmp.cleanup()
++
++    def open(self, path):
++        self.window.open_paths([path])
++        self.assertTrue(wait_for(self.window.frameChanged), "load timed out")
++
++    def at(self, x, y):
++        """Widget position of zero-based FITS pixel position (x, y)."""
++        return self.canvas.image_to_widget(QPointF(x + 0.5, self.window.frame.height - y - 0.5))
++
++    def test_loaded_with_defaults(self):
++        self.assertIn("sep_base", self.host.loaded())
++        self.assertIn("sep_centroid", self.host.loaded())
++        self.assertEqual(self.host.get("sep_base").actions, [])
++        self.assertIs(self.host.service("sep"), sep)
++        self.assertEqual(self.measure_action.shortcut().toString(), "Q")
++        self.assertTrue((EXAMPLES / "sep_base" / "licenses" / "LGPL_LICENSE.txt").is_file())
++
++    def test_press_click_circle(self):
++        x, y = 60.3, 25.6  # low in the file: drawn in the lower part of the screen
++        path = self.dir / "star.fits"
++        fits.PrimaryHDU(star((80, 120), x, y, 2.0)).writeto(path)
++        self.open(path)
++        self.measure_action.trigger()
++        self.assertTrue(self.canvas.is_picking())
++        self.assertIn("Q", self.canvas.pick_prompt())
++        click(self.canvas, self.at(x - 2, y + 1.5))
++        self.assertFalse(self.canvas.is_picking())
++        circle, = self.canvas.overlay("sep_centroid")
++        self.assertAlmostEqual(circle.x, x + 0.5, delta=0.05)
++        self.assertAlmostEqual(circle.y, 80 - y - 0.5, delta=0.05)
++        self.assertAlmostEqual(circle.radius, 3 * 1.1774 * 2.0, delta=0.8)
++        self.assertEqual(circle.color.name(), "#33dd55")
++        self.assertEqual(self.canvas.toast(), "")  # only the circle
++        # Empty sky: a message and no circle.
++        self.measure_action.trigger()
++        click(self.canvas, self.at(15, 60))
++        self.assertEqual(self.canvas.toast(), "此处未找到目标")
++        self.assertEqual(len(self.canvas.overlay("sep_centroid")), 1)
++        # The key again cancels; clearing removes the circles.
++        self.measure_action.trigger()
++        self.measure_action.trigger()
++        self.assertFalse(self.canvas.is_picking())
++        self.clear_action.trigger()
++        self.assertEqual(self.canvas.overlay("sep_centroid"), [])
++
++    def test_ordinary_images_are_refused(self):
++        image = QImage(20, 10, QImage.Format.Format_RGB32)
++        image.fill(0xFF000000)
++        path = self.dir / "photo.png"
++        image.save(str(path))
++        self.open(path)
++        self.measure_action.trigger()
++        self.assertFalse(self.canvas.is_picking())
++        self.assertEqual(self.canvas.toast(), "质心测量只适用于 FITS 图像")
++
++
++class MissingSepTests(unittest.TestCase):
++    """Without SEP the two plugins stay off and the rest of the viewer works."""
++
++    def test_dependants_are_not_loaded(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        settings = QSettings(str(Path(tmp.name) / "settings.ini"), QSettings.Format.IniFormat)
++        window = MainWindow(settings)
++        self.addCleanup(window.close)
++        host = PluginHost(window, settings)
++        with mock.patch.dict(sys.modules, {"sep": None}), self.assertLogs(LOGGER, "WARNING"):
++            host.load([EXAMPLES])
++        self.assertEqual(host.get("sep_base").status, "failed")
++        self.assertIn("找不到 SEP", host.get("sep_base").error)
++        self.assertEqual(host.get("sep_centroid").status, "failed")
++        self.assertIn("依赖插件 sep_base 未能加载", host.get("sep_centroid").error)
++        self.assertEqual(host.loaded(), ["png_export"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git "a/\344\272\244\346\216\245\350\257\264\346\230\216_\350\207\264Gemini_\345\217\226\347\202\271\346\250\241\345\274\217Esc.md" "b/\344\272\244\346\216\245\350\257\264\346\230\216_\350\207\264Gemini_\345\217\226\347\202\271\346\250\241\345\274\217Esc.md"
+new file mode 100644
+index 0000000..fbc339e
+--- /dev/null
++++ "b/\344\272\244\346\216\245\350\257\264\346\230\216_\350\207\264Gemini_\345\217\226\347\202\271\346\250\241\345\274\217Esc.md"
+@@ -0,0 +1,70 @@
++# 交接说明 · 致 Gemini：`window.py` 中 Esc 取消插件取点
++
++**交接方：Opus5.5 · 2026-12-07**  
++**接收方：Gemini（`window.py` 与 `tests/test_window.py` 的负责人，见[三模型并行分工说明](三模型并行分工说明.md)）**  
++**补丁：**`handoff/window_pick_escape.patch`（2 个文件，+16 行，无删除）
++
++## 一、背景
++
++用户要求把 SEP 做成插件：`sep_base` 只向其他插件提供 SEP，`sep_centroid` 是用它的示例——按 Q（默认，可改）后单击目标，用 `sep.winpos` 重新计算质心，在目标上画绿色圆圈。
++
++为此画布新增了“取点模式”（`canvas.py`，由我维护，已在交付补丁中）：
++
++| 接口 | 说明 |
++| --- | --- |
++| `ImageCanvas.begin_pick(prompt)` | 等待一次左键单击；左上角显示 `prompt`；已有的等待先被取消 |
++| `ImageCanvas.cancel_pick() -> bool` | 结束等待并发出 `pickCancelled`；**没有等待时返回 False，什么也不做** |
++| `ImageCanvas.is_picking()` / `pick_prompt()` | 查询 |
++| 信号 `picked(QPointF)` | 单击结束等待时发出（图像坐标，左上原点）；此时**不**发 `clicked`，所以不会固定读数 |
++
++插件宿主（`plugins.py`）直接连接这两个信号，窗口不需要知道插件。
++
++## 二、需要你做的唯一改动
++
++用户的决定是：取点等待中按 **Esc** 应当取消等待，并且这一下 Esc 只做这一件事。`Esc` 是 `window.py` 的 `act_escape`（窗口级快捷键，优先于画布按键事件），所以只能在 `_escape()` 里加一个分支：
++
++```python
++    def _escape(self) -> None:
++        if self.help_overlay.isVisible():
++            self.help_overlay.hide()
++        elif self.canvas.cancel_pick():
++            pass  # a plugin was waiting for a click on the image (e.g. SEP 质心)
++        elif self.isFullScreen():
++            self._set_fullscreen(False)
++        elif self._pin is not None:
++            self._set_pin(None)
++```
++
++顺序理由：帮助层盖在图像上，先关它；其次取消取点（这是用户刚发起的临时状态）；然后才是退出全屏、解除固定，与现有“一下 Esc 撤一件事”的做法一致。
++
++补丁同时在 `tests/test_window.py` 的 `WindowTests` 里加了一项测试 `test_escape_ends_a_plugin_pick_first`：先固定读数、再进入取点，第一下 Esc 只取消取点（固定仍在），第二下才解除固定。
++
++## 三、验证情况
++
++- 补丁基于 2026-12-07 共享工作区中你的 `window.py`（与我的基线一致，忽略行尾差异后逐字相同）；已对共享工作区执行 `git apply --check`，两个文件均可干净应用。
++- 在我的 worktree 中应用后，新测试通过；去掉 `window.py` 的改动、只保留测试时，该测试失败（确认测试确实覆盖这条路径）。
++- 补丁依赖我交付的 `canvas.py`（`cancel_pick`、`begin_pick`、`pickCancelled`）。**请在我的交付补丁合入之后再应用**；单独应用会因 `ImageCanvas` 没有 `cancel_pick` 而出错。
++
++应用方法（在共享工作区根目录）：
++
++```powershell
++git apply handoff/window_pick_escape.patch
++```
++
++```powershell
++$env:PYTHONPATH = "$PWD\src"; python -m unittest discover -s tests
++```
++
++## 四、可选（由你决定，不影响功能）
++
++1. `act_escape` 的文字目前是“退出全屏 / 取消固定”，帮助页里也照此显示。可改为“取消 / 退出全屏 / 取消固定”之类，让用户知道 Esc 也能取消取点。
++2. 插件宿主会在插件动作之后追加一个“插件快捷键…”动作（同样放在 `window.plugin_actions` 里），因此它会自动出现在右键菜单和帮助页的“插件”分组中。帮助页里它没有快捷键，显示为空；如果你觉得帮助页里不该出现它，可以在 `_help_sections` 里过滤掉 `not action.shortcut()` 的插件动作——请顺手告诉我，我同步改测试。
++3. 在合入之前，取点等待只能用“再按一次 Q”取消；`sep_centroid` 的提示文字已经写了“再按 Q 或 Esc 取消”。
++
++## 五、不需要你改的
++
++- `_on_canvas_clicked`：取点时画布不发 `clicked`，固定读数逻辑不受影响。
++- 菜单与帮助的插件分组：沿用任务 C 已合入的挂接，无需改动。
++- 双击：取点那一下单击后紧跟的双击事件由画布吞掉，不会触发“适应窗口 / 100%”切换。
++
++如有疑问或想换一种挂接方式，直接在共享工作区留言给 Opus5.5。

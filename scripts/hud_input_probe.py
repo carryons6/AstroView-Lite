@@ -1,0 +1,108 @@
+"""Temporary Qt input driver for plugin_acceptance.py; excluded from both release ZIPs."""
+from dataclasses import fields
+import json
+import os
+from pathlib import Path
+import time
+import traceback
+
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
+from PySide6.QtGui import QFont, QFontDatabase, QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication
+
+
+def register(context):
+    app = QApplication.instance()
+    window = context.dialog_parent()
+    canvas = window.canvas
+    api = context.service("sep_centroid")
+    report_file = Path(os.environ["ASTROVIEW_HUD_REPORT"])
+    evidence = Path(os.environ["ASTROVIEW_HUD_EVIDENCE"])
+    result = {"ok": False}
+    deadline = time.monotonic() + 40
+    panel = None
+
+    def finish():
+        report_file.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        if panel is not None:
+            panel.close()
+        window.close()
+        app.quit()
+
+    def later(func, ms=25):
+        def guarded():
+            try:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Timed out waiting for the viewer")
+                func()
+            except Exception:
+                result["error"] = traceback.format_exc()
+                finish()
+        QTimer.singleShot(ms, guarded)
+
+    def key(code, text):
+        for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            app.sendEvent(canvas, QKeyEvent(kind, code, Qt.KeyboardModifier.NoModifier, text))
+
+    def click(position):
+        left = Qt.MouseButton.LeftButton
+        for kind, buttons in ((QEvent.Type.MouseButtonPress, left), (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+            app.sendEvent(canvas, QMouseEvent(kind, position, canvas.mapToGlobal(position), left, buttons,
+                                              Qt.KeyboardModifier.NoModifier))
+
+    def record(label):
+        m = api.last()
+        assert m is not None and m.ok, m
+        result[label] = {f.name: dict(m.params) if f.name == "params" else getattr(m, f.name) for f in fields(m)}
+        rows = list(canvas.hud("sep_hud").rows)
+        assert dict(rows)["X"] == f"{m.x+1:.3f}" and dict(rows)["Y"] == f"{m.y+1:.3f}"
+        result[label + "_hud_rows"] = rows
+        assert canvas.grab().save(str(evidence / f"hud-{label}.png"))
+
+    def after_edit():
+        if api.last().params["detect_sigma"] != 2:
+            later(after_edit)
+            return
+        assert len(canvas.overlay("sep_centroid")) == 1
+        record("edited")
+        assert panel.grab().save(str(evidence / "parameters-2sigma.png"))
+        result["ok"] = True
+        finish()
+
+    def show_parameters():
+        nonlocal panel
+        hud = dict(canvas.hud_rects())["sep_hud"]
+        click(hud.center())
+        panels = [w for w in app.topLevelWidgets() if w.windowTitle() == "SEP 参数" and w.isVisible()]
+        assert len(panels) == 1, [w.windowTitle() for w in app.topLevelWidgets()]
+        panel = panels[0]
+        assert not panel.isModal()
+        control = panel.controls["detect_sigma"]
+        assert control.value() == 3
+        assert panel.grab().save(str(evidence / "parameters-3sigma.png"))
+        control.setValue(2.)
+        later(after_edit)
+
+    def measure_star():
+        if window.frame is None or not window.isActiveWindow():
+            window.activateWindow()
+            later(measure_star)
+            return
+        font = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "msyh.ttc"
+        if font.exists():
+            families = QFontDatabase.applicationFontFamilies(QFontDatabase.addApplicationFont(str(font)))
+            if families:
+                app.setFont(QFont(families[0], 10))
+        window.resize(1100, 800)
+        canvas.setFocus()
+        assert not dict(canvas.hud_rects()).get("sep_hud")
+        key(Qt.Key.Key_Q, "q")
+        assert canvas.is_picking()
+        click(canvas.image_to_widget(QPointF(47.5, window.frame.height - 36.5)))
+        assert api.last().ok and len(canvas.overlay("sep_centroid")) == 1
+        key(Qt.Key.Key_W, "w")
+        assert "sep_hud" in dict(canvas.hud_rects())
+        record("default")
+        later(show_parameters)
+
+    later(measure_star, 100)

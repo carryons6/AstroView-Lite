@@ -1,0 +1,8 @@
+{
+  "id": "png_export",
+  "name": "导出显示图像",
+  "version": "0.1.0",
+  "api_version": 1,
+  "module": "png_export",
+  "description": "把屏幕上的图像按当前拉伸、范围、反色、对比度和亮度导出为全分辨率 PNG（不含光标与界面叠加）。"
+}

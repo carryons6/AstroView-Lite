@@ -1,0 +1,50 @@
+SEP 基础库插件（sep_base）随附的第三方软件
+==========================================
+
+本插件本身不提供任何功能，只把 SEP 提供给其他插件使用。
+
+SEP（Source Extraction and Photometry）1.4.1
+  主页与源代码：https://github.com/sep-developers/sep
+  （本版本对应标签 v1.4.1：https://github.com/sep-developers/sep/tree/v1.4.1）
+  作者：见 AUTHORS.md
+
+许可证
+------
+SEP 整体以 GNU 较宽松通用公共许可证（LGPL）第 3 版或（由您选择）任何更新版本发布：
+  * 由 SExtractor 派生的代码：LGPLv3+，全文见 LGPL_LICENSE.txt；
+    LGPL 第 3 版以 GNU 通用公共许可证第 3 版为基础，全文见 GPL-3.0.txt；
+  * 由 photutils 派生的代码（src/overlap.h）：BSD 3-Clause，见 BSD_LICENSE.txt；
+  * Python 封装（sep.pyx）：MIT，见 MIT_LICENSE.txt。
+
+本插件包含的文件
+----------------
+独立插件包中的 vendor\sep.cp312-win_amd64.pyd 复制自打包环境中的 SEP 1.4.1，
+适用于 CPython 3.12、64 位 Windows 和 NumPy 2。本项目的发布环境使用
+conda-forge 软件包 sep-1.4.1-py312h196c9fc_3，复制时保留原始二进制。
+
+替换 SEP
+--------
+SEP 以独立的动态模块形式提供，您可以随时替换它：把您自己从上述源代码
+（或其修改版）编译得到、与本程序匹配（CPython 3.12、64 位 Windows、NumPy 2）
+的 sep.cp312-win_amd64.pyd 放入 vendor 文件夹，覆盖原文件后重新启动本程序即可。
+删除 vendor 文件夹中的文件则会使本插件及依赖它的插件不再加载，主程序不受影响。
+
+如需本插件所含 SEP 版本的完整源代码，可从上面的地址获取；
+也可以联系本程序的发布者索取。
+
+-----------------------------------------------------------------------------
+
+Third-party software shipped with the SEP base plugin (sep_base)
+
+SEP (Source Extraction and Photometry) 1.4.1,
+https://github.com/sep-developers/sep (tag v1.4.1). Authors: see AUTHORS.md.
+SEP as a whole is licensed under the GNU LGPL version 3 or (at your option)
+any later version (LGPL_LICENSE.txt, which supplements GPL-3.0.txt). Code
+derived from photutils is BSD 3-Clause (BSD_LICENSE.txt); the Python wrapper
+is MIT (MIT_LICENSE.txt).
+
+The separate plugin pack copies vendor\sep.cp312-win_amd64.pyd from SEP 1.4.1
+in the selected build environment. The project's release environment uses the
+unmodified binary from conda-forge package sep-1.4.1-py312h196c9fc_3.
+You may replace it with your own build of SEP (or a modified version) for
+CPython 3.12, 64-bit Windows and NumPy 2; restart the viewer afterwards.

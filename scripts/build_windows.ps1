@@ -1,11 +1,16 @@
 <#
-Build a portable Windows folder: artifacts/dist/AstroViewLite/AstroViewLite.exe
+Build the portable Windows app:
+  artifacts/dist/AstroViewLite/AstroViewLite.exe       (folder, ready to run)
+  artifacts/AstroViewLite-<version>-win64-portable.zip (the same folder, zipped)
 
 Usage: powershell -NoProfile -File scripts/build_windows.ps1 [-Python C:\path\python.exe]
 
 Runs the tests, builds with PyInstaller, then smoke-tests the frozen app with
 only system DLLs on PATH. Nothing is installed; all output stays in artifacts/.
 Keep the _internal folder next to AstroViewLite.exe when copying the app.
+The frozen app keeps its settings in AstroViewLite.ini beside the executable.
+This file must stay ASCII: Windows PowerShell 5.1 reads BOM-less scripts in
+the ANSI code page.
 #>
 [CmdletBinding()]
 param(
@@ -32,6 +37,10 @@ try {
     if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
         throw "Python not found at $Python. Pass -Python with an environment that has PySide6, NumPy, Astropy and PyInstaller."
     }
+    $versionMatch = Select-String -LiteralPath (Join-Path $package '__init__.py') -Pattern '__version__\s*=\s*"([^"]+)"'
+    if (-not $versionMatch) { throw 'Could not read __version__ from astroview_lite/__init__.py.' }
+    $version = $versionMatch.Matches[0].Groups[1].Value
+    $zip = Join-Path $root "artifacts\AstroViewLite-$version-win64-portable.zip"
     # Conda keeps Qt support DLLs in Library\bin; PyInstaller must see them.
     $condaBin = Join-Path (Split-Path -Parent $Python) 'Library\bin'
     if (Test-Path -LiteralPath $condaBin) { $env:PATH = $condaBin + ';' + $env:PATH }
@@ -61,6 +70,11 @@ try {
     & $Python @pyInstallerArguments
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit $LASTEXITCODE)." }
 
+    # PyInstaller supplies a clean onedir. Ship only installation instructions.
+    $pluginsDir = Join-Path $appDirectory 'plugins'
+    New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'portable\plugins\README.txt') -Destination $pluginsDir
+
     Write-Host 'Smoke-testing the frozen app...'
     $env:PATH = (Join-Path $env:SystemRoot 'System32') + ';' + $env:SystemRoot
     [Environment]::SetEnvironmentVariable('PYTHONPATH', $null, 'Process')
@@ -74,8 +88,23 @@ try {
     }
     if ($process.ExitCode -ne 0) { throw "Frozen smoke test failed (exit $($process.ExitCode)); see $report" }
 
-    Copy-Item -LiteralPath (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE') -Destination $appDirectory -Force
+    $settingsFile = Join-Path $appDirectory 'AstroViewLite.ini'
+    if (Test-Path -LiteralPath $settingsFile) { Remove-Item -LiteralPath $settingsFile -Force }
+    Copy-Item -LiteralPath (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE'),
+        (Join-Path $PSScriptRoot 'register_windows.ps1') -Destination $appDirectory -Force
+    # Double-click launchers: FITS file association and safe mode (non-ASCII names, so copied by pattern).
+    Copy-Item -Path (Join-Path $PSScriptRoot 'portable\*.bat') -Destination $appDirectory -Force
+
+    Write-Host 'Zipping...'
+    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    # UTF-8 entry names with the zip Unicode flag, so the Chinese .bat names
+    # unzip correctly on any system.
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($appDirectory, $zip,
+        [System.IO.Compression.CompressionLevel]::Optimal, $true, [System.Text.Encoding]::UTF8)
+
     Write-Host "Portable app: $executable"
+    Write-Host ("Portable zip: {0} ({1:N0} MB)" -f $zip, ((Get-Item -LiteralPath $zip).Length / 1MB))
 }
 catch {
     Write-Error -Message $_.Exception.Message -ErrorAction Continue

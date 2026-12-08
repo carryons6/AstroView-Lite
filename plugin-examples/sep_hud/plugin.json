@@ -1,0 +1,9 @@
+{
+  "id": "sep_hud",
+  "name": "SEP HUD 与参数",
+  "version": "1.0.0",
+  "api_version": 1,
+  "module": "sep_hud",
+  "requires": ["sep_centroid"],
+  "description": "在画布右上角显示 SEP 质心参数与最近测量结果（按 W 开关），并提供非模态参数调节面板（按 Shift+Q 或单击 HUD 打开）。"
+}

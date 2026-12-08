@@ -1,0 +1,38 @@
+diff --git a/src/astroview_lite/window.py b/src/astroview_lite/window.py
+index 5337983..c5d547a 100644
+--- a/src/astroview_lite/window.py
++++ b/src/astroview_lite/window.py
+@@ -1014,6 +1014,8 @@ class MainWindow(QMainWindow):
+     def _escape(self) -> None:
+         if self.help_overlay.isVisible():
+             self.help_overlay.hide()
++        elif self.canvas.cancel_pick():
++            pass  # a plugin was waiting for a click on the image (e.g. SEP 质心)
+         elif self.isFullScreen():
+             self._set_fullscreen(False)
+         elif self._pin is not None:
+diff --git a/tests/test_window.py b/tests/test_window.py
+index 2261dc3..275b1d9 100644
+--- a/tests/test_window.py
++++ b/tests/test_window.py
+@@ -44,6 +44,20 @@ class WindowTests(unittest.TestCase):
+         fits.PrimaryHDU(data, fits.Header(header)).writeto(path)
+         return path
+ 
++    def test_escape_ends_a_plugin_pick_first(self):
++        self.open(self.fits_file("pick.fits", np.zeros((4, 6), np.float32)))
++        cancelled = []
++        self.window.canvas.pickCancelled.connect(lambda: cancelled.append(True))
++        self.window._set_pin(QPointF(1.5, 1.5))
++        self.window.canvas.begin_pick("单击目标")
++        self.window.act_escape.trigger()
++        self.assertFalse(self.window.canvas.is_picking())
++        self.assertEqual(cancelled, [True])
++        self.assertIsNotNone(self.window._pin)  # one Esc, one thing undone
++        self.window.act_escape.trigger()
++        self.assertIsNone(self.window._pin)
++        self.assertEqual(cancelled, [True])
++
+     def test_browse_folder(self):
+         for i in (10, 2, 1):
+             self.fits_file(f"img{i}.fits", np.full((4, 6), float(i), dtype=np.float32))
