@@ -106,9 +106,12 @@ class FrameView:
 class Overlay:
     """A plugin's own drawing layer over the image (pixel coordinates as above).
 
-    Shapes stay while the same image is shown, also when its display settings
-    change, and are removed when another image, HDU or plane is shown.
-    Line widths are in screen pixels, so they look the same at every zoom.
+    Shapes belong to the frame they were drawn on: the file, HDU and cube
+    plane shown at the time. They stay when display settings change, are
+    hidden while another frame is shown and come back when that frame is
+    shown again, until the viewer is closed. (Since 0.2.0; before, they were
+    removed when another frame was shown.) Line widths are in screen pixels,
+    so they look the same at every zoom.
     """
 
     def __init__(self, host, info):
@@ -117,13 +120,15 @@ class Overlay:
 
     def add_circle(self, x: float, y: float, radius: float, color: QColor | str = "#33dd55",
                    width: float = 2.0) -> None:
-        """Circle of ``radius`` image pixels centred on pixel position (x, y)."""
+        """Circle of ``radius`` image pixels centred on pixel position (x, y) of the frame shown."""
         self._host.overlay_add_circle(self._info, x, y, radius, QColor(color), width)
 
     def clear(self) -> None:
+        """Remove this plugin's shapes from the frame shown; other frames keep theirs."""
         self._host.overlay_clear(self._info)
 
     def count(self) -> int:
+        """Number of this plugin's shapes on the frame shown."""
         return self._host.overlay_count(self._info)
 
 
@@ -259,9 +264,10 @@ class PluginContext:
         """Call ``callback()`` after another image, HDU or cube plane is shown, or the image is closed.
 
         Experimental extension of API 1. Not called when only display settings
-        (stretch, range, contrast) change. By then overlays of the previous
-        image are gone and :meth:`frame` describes the new one (None when
-        nothing is shown). Exceptions count as the plugin's failures.
+        (stretch, range, contrast) change. By then the overlay shows the
+        shapes drawn on the new frame earlier, if any, and :meth:`frame`
+        describes it (None when nothing is shown). Exceptions count as the
+        plugin's failures.
         """
         self._host.on_frame_changed(self._info, callback)
 

@@ -256,7 +256,7 @@ class CentroidPluginTests(unittest.TestCase):
         api.reset()
         self.assertEqual(events, ["params"])
 
-    def test_remeasurement_preserves_earlier_circles_and_clears_on_frame_change(self):
+    def test_remeasurement_preserves_earlier_circles_and_each_frame_keeps_its_own(self):
         api = self.host.service("sep_centroid")
         data = star((85, 100), 25.3, 23.6, 2, flux=2000) + star((85, 100), 67.2, 59.4, 2, flux=1200)
         path = self.dir / "two.fits"
@@ -280,12 +280,36 @@ class CentroidPluginTests(unittest.TestCase):
         self.assertEqual(api.remeasure().x, original.x)
         self.assertEqual(self.canvas.overlay("sep_centroid"), [first, second])
         self.assertEqual(events, ["params", "result", "params", "result"])
+        remeasured = api.last()
         other = self.dir / "other.fits"
         fits.writeto(other, data)
         self.open(other)
         self.assertIsNone(api.last())
         self.assertIsNone(api.remeasure())
         self.assertEqual(events[-1], "cleared")
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [])
+        self.measure_action.trigger()
+        click(self.canvas, self.at(25, 24))
+        on_other, = self.canvas.overlay("sep_centroid")
+        # Back on the first file: its circles and its last result return (since 1.2.0).
+        self.open(path)
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [first, second])
+        self.assertIs(api.last(), remeasured)
+        self.assertEqual(events[-1], "result")
+        api.set_params({"detect_sigma": 50})
+        self.assertFalse(api.remeasure().ok)  # replaces only this file's last circle
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [first])
+        api.reset()
+        api.remeasure()
+        self.clear_action.trigger()  # clears this file only
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [])
+        self.assertIsNone(api.last())
+        self.open(other)
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [on_other])
+        self.assertTrue(api.last().ok)
+        self.open(path)
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [])
+        self.assertIsNone(api.last())
 
     def test_press_click_circle(self):
         x, y = 60.3, 25.6  # low in the file: drawn in the lower part of the screen

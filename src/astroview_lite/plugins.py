@@ -199,8 +199,9 @@ class PluginHost(QObject):
         # Replaceable for tests and the packaged smoke test.
         self.save_dialog: Callable[[str, str, str], str] = self._file_dialog
         self._pick: tuple[PluginInfo, Callable[[float, float], None]] | None = None
-        self._overlays: dict[str, list[OverlayCircle]] = {}
-        self._overlay_frame: tuple | None = None
+        # Shapes per frame (path, HDU, plane, size), then per plugin; kept for the whole session.
+        self._overlays: dict[tuple, dict[str, list[OverlayCircle]]] = {}
+        self._overlay_frame: tuple | None = _frame_identity(window.frame)  # the frame whose shapes are shown
         self._huds: dict[str, HudState] = {}
         self._frame_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
         self._shown_frame: tuple | None = _frame_identity(window.frame)
@@ -397,26 +398,40 @@ class PluginHost(QObject):
         frame = self.window.frame
         if frame is None:
             raise RuntimeError("没有显示中的图像")
-        identity = _frame_identity(frame)
-        if identity != self._overlay_frame:
-            self._clear_overlays()
-            self._overlay_frame = identity
+        self._show_overlays(_frame_identity(frame))
         u, v = to_canvas(frame, x, y)
-        shapes = self._overlays.setdefault(info.id, [])
+        shapes = self._overlays.setdefault(self._overlay_frame, {}).setdefault(info.id, [])
         shapes.append(OverlayCircle(u, v, float(radius), QColor(color), float(width)))
         self.window.canvas.set_overlay(info.id, shapes)
 
     def overlay_clear(self, info: PluginInfo) -> None:
-        self._overlays.pop(info.id, None)
+        """Remove the plugin's shapes from the frame shown; other frames keep theirs."""
+        layers = self._overlays.get(self._overlay_frame, {})
+        layers.pop(info.id, None)
+        if not layers:
+            self._overlays.pop(self._overlay_frame, None)
         self.window.canvas.set_overlay(info.id, [])
 
     def overlay_count(self, info: PluginInfo) -> int:
-        return len(self._overlays.get(info.id, []))
+        return len(self._overlays.get(self._overlay_frame, {}).get(info.id, []))
 
-    def _clear_overlays(self) -> None:
-        for plugin_id in list(self._overlays):
+    def _show_overlays(self, identity: tuple | None) -> None:
+        """Put the shapes drawn on frame ``identity`` on the canvas, in place of the previous frame's."""
+        if identity == self._overlay_frame:
+            return
+        for plugin_id in self._overlays.get(self._overlay_frame, {}):
             self.window.canvas.set_overlay(plugin_id, [])
-        self._overlays.clear()
+        self._overlay_frame = identity
+        for plugin_id, shapes in self._overlays.get(identity, {}).items():
+            self.window.canvas.set_overlay(plugin_id, shapes)
+
+    def _forget_overlays(self, info: PluginInfo) -> None:
+        """Remove the plugin's shapes from every frame."""
+        for identity in list(self._overlays):
+            self._overlays[identity].pop(info.id, None)
+            if not self._overlays[identity]:
+                del self._overlays[identity]
+        self.window.canvas.set_overlay(info.id, [])
 
     # ------------------------------------------- HUD panels (experimental)
     def hud_update(self, info: PluginInfo, **changes) -> None:
@@ -548,16 +563,14 @@ class PluginHost(QObject):
             del self.services[name]
         if self._pick is not None and self._pick[0] is info:
             self.window.canvas.cancel_pick()
-        self.overlay_clear(info)
+        self._forget_overlays(info)
         self._huds.pop(info.id, None)
         self.window.canvas.set_hud(info.id, None)
         self._frame_callbacks = [(owner, cb) for owner, cb in self._frame_callbacks if owner is not info]
 
     def _on_frame_changed(self) -> None:
         identity = _frame_identity(self.window.frame)
-        if identity != self._overlay_frame:
-            self._clear_overlays()
-            self._overlay_frame = None
+        self._show_overlays(identity)  # the shapes drawn on this frame earlier, if any
         if identity != self._shown_frame:  # another image, HDU or plane; not new display settings
             self._shown_frame = identity
             for info, callback in list(self._frame_callbacks):

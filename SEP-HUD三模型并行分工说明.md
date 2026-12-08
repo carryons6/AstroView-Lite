@@ -79,6 +79,7 @@ api.params()              # dict：当前的全部参数
 api.set_params(changes)   # 校验并保存，返回生效后的全部参数；任一项非法即抛 ValueError（附中文原因），所有项都不保存
 api.reset()               # 恢复默认，返回全部参数
 api.last()                # 当前图像上最近一次测量的 Measurement；换图后为 None
+                          #   （2026-12-08 起：切回已测过的图像时恢复该图像的结果，见《交付说明_圆圈与帧绑定_Opus5.5》）
 api.remeasure()           # 用当前参数重测上次单击处，替换上次的圆圈；返回 Measurement，没有可重测的单击时返回 None
 api.subscribe(callback)   # 参数或结果变化后调用 callback(event)，event 为 "params"、"result" 或 "cleared"；返回取消订阅的函数
 ```

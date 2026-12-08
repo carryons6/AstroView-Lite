@@ -103,7 +103,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
 
 - `png_export`（导出显示图像）：右键菜单“导出显示图像…”或 `Ctrl+E`，把屏幕上的图像按当前拉伸、显示范围、反色、对比度和亮度导出为全分辨率 PNG，方向与屏幕一致，不含光标、标记、HUD 等叠加。
 - `sep_base`（SEP 基础库）：为其他插件提供 SEP。外部插件包将编译模块放在 `sep_base/vendor` 下，许可证与来源见 `sep_base/licenses`。
-- `sep_centroid`（SEP 质心，需要 `sep_base`）：按 `Q` 后单击目标，用 SEP 的窗口质心（`sep.winpos`）重新定位，并在目标上画绿色圆圈，半径默认为 3 倍半光半径（约 1.5 FWHM）；再按 `Q` 或 `Esc` 取消。右键菜单“清除质心标记”删除圆圈。只适用于 FITS 图像。1.1.0 起支持可调参数并自动保存；移除 `sep_hud` 后质心测量照常工作并沿用已保存的参数。
+- `sep_centroid`（SEP 质心，需要 `sep_base`）：按 `Q` 后单击目标，用 SEP 的窗口质心（`sep.winpos`）重新定位，并在目标上画绿色圆圈，半径默认为 3 倍半光半径（约 1.5 FWHM）；再按 `Q` 或 `Esc` 取消。圆圈与所在的图像（文件、HDU、平面）绑定：切换到其他图像再切回，圆圈和 HUD 中的上次结果仍在，关闭程序后清空。右键菜单“清除质心标记”只删除当前图像上的圆圈。只适用于 FITS 图像。1.1.0 起支持可调参数并自动保存；移除 `sep_hud` 后质心测量照常工作并沿用已保存的参数。
 - `sep_hud`（SEP HUD 与参数，需要 `sep_centroid` 1.1.0 及主程序 0.2.0 或更新）：按 `W` 开关画布右上角的半透明 HUD（默认隐藏，记住开关状态），显示当前 SEP 参数和上次测量结果（质心 FITS 坐标与 WCS RA/Dec、r50/FWHM、椭圆参数、峰值、背景与 rms、孔径流量与 SNR、winpos 收敛状态与耗时，或失败原因）；单击 HUD 或按 `Shift+Q` 打开非模态“SEP 参数”面板，修改后 200 ms 自动在上次单击位置重测并刷新圆圈与 HUD，提供“恢复默认”并记住面板位置。HUD 不进入 PNG 导出。
 
 插件的快捷键可以在右键菜单“插件快捷键…”中更改或清除，下次启动仍然有效。

@@ -255,7 +255,10 @@ class CentroidService:
         self._listeners = {}
         self._frame_key = None
         self._last = None
-        self._marks = []  # successful circles, in click order
+        self._marks = []  # successful circles on the frame shown, in click order
+        # (marks, last) of the other frames measured in this session: the viewer
+        # keeps each frame's circles, so switching back restores the result too.
+        self._frames = {}
         # Host API 1 in 0.1.0 has no frame-change hook. The viewer's window has
         # this signal in both releases; attachment is optional for other hosts.
         parent = getattr(context, "dialog_parent", None)
@@ -329,8 +332,10 @@ class CentroidService:
                 LOG.exception("质心测量订阅回调失败")
 
     def clear(self):
+        """Remove the circles and the result of the frame shown; other frames keep theirs."""
+        self._sync_frame()
         self._overlay.clear()
-        self._marks.clear()
+        self._marks = []
         self._last = None
         self._notify("cleared")
 
@@ -338,9 +343,15 @@ class CentroidService:
         frame = self._context.frame()
         key = (frame.path, frame.hdu, frame.plane, frame.width, frame.height) if frame else None
         if key != self._frame_key:
+            had_result = self._last is not None
+            if self._frame_key is not None and (self._marks or self._last is not None):
+                self._frames[self._frame_key] = (self._marks, self._last)
             self._frame_key = key
+            self._marks, self._last = self._frames.pop(key, ([], None))
             if self._last is not None:
-                self.clear()
+                self._notify("result")
+            elif had_result:
+                self._notify("cleared")
         return frame
 
     def last(self):

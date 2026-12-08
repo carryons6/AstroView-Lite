@@ -396,7 +396,7 @@ class ImageAccessTests(unittest.TestCase):
 
         self.assertTrue(green_near(centre.x() + 4 * scale, centre.y()))
         self.assertFalse(green_near(centre.x(), centre.y()))
-        # Kept while the display settings change, removed with the image.
+        # Kept while the display settings change; hidden while another image is shown.
         self.window.stretch_combo.setCurrentIndex(self.window.stretch_combo.findData("sqrt"))
         self.assertTrue(wait_for(self.window.frameChanged))
         self.assertEqual(overlay.count(), 1)
@@ -405,10 +405,54 @@ class ImageAccessTests(unittest.TestCase):
         self.assertEqual(overlay.count(), 0)
         self.assertEqual(self.canvas.overlay("probe"), [])
         overlay.add_circle(1, 2, 1)
-        circle, = self.canvas.overlay("probe")
-        self.assertEqual((circle.x, circle.y), (1.5, 2.5))
-        overlay.clear()
+        on_png, = self.canvas.overlay("probe")
+        self.assertEqual((on_png.x, on_png.y), (1.5, 2.5))
+        # Back to the FITS image: its circle returns, the PNG's is not shown.
+        self.open(self.dir / "img.fits")
+        self.assertEqual(self.canvas.overlay("probe"), [circle])
+        self.assertEqual(overlay.count(), 1)
+        overlay.clear()  # only the image shown
+        self.assertEqual((self.canvas.overlay("probe"), overlay.count()), ([], 0))
+        self.open_png()
+        self.assertEqual(self.canvas.overlay("probe"), [on_png])
+        self.open(self.dir / "img.fits")
         self.assertEqual(self.canvas.overlay("probe"), [])
+
+    def test_overlay_belongs_to_hdu_and_plane(self):
+        cube = np.zeros((3, 20, 30), np.float32)
+        path = self.dir / "cube.fits"
+        fits.HDUList([fits.PrimaryHDU(np.zeros((10, 12), np.float32)), fits.ImageHDU(cube)]).writeto(path)
+        self.open(path)
+        overlay = self.probe.ctx.overlay()
+        overlay.add_circle(2, 3, 2)  # primary HDU
+        self.change(lambda: self.window._choose_hdu(1))
+        self.assertEqual(self.canvas.overlay("probe"), [])
+        overlay.add_circle(5, 6, 2)  # first plane of the cube
+        first_plane = self.canvas.overlay("probe")
+        self.change(lambda: self.window.plane_spin.setValue(2))
+        self.assertEqual(self.canvas.overlay("probe"), [])
+        self.change(lambda: self.window.plane_spin.setValue(1))
+        self.assertEqual(self.canvas.overlay("probe"), first_plane)
+        self.change(lambda: self.window._choose_hdu(0))
+        circle, = self.canvas.overlay("probe")
+        self.assertEqual((circle.x, circle.y), (2.5, 10 - 3 - 0.5))
+
+    def test_failed_registration_leaves_no_circles(self):
+        self.open_fits(np.zeros((10, 12), np.float32))
+        write_plugin(self.dir / "more", "drawer", """
+            def register(context):
+                context.overlay().add_circle(3, 3, 2)
+                raise RuntimeError("注册失败")
+        """)
+        with self.assertLogs(LOGGER, "ERROR"):
+            self.host.load([self.dir / "more"])
+        self.assertEqual(self.host.get("drawer").status, "failed")
+        self.assertEqual(self.canvas.overlay("drawer"), [])
+        self.assertFalse(any("drawer" in layers for layers in self.host._overlays.values()))
+
+    def change(self, step):
+        step()
+        self.assertTrue(wait_for(self.window.frameChanged), "load timed out")
 
     def test_overlay_needs_an_image(self):
         with self.assertRaises(RuntimeError):
