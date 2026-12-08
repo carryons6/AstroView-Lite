@@ -8,20 +8,30 @@ A folder there means the plugin is on; deleting it turns it off. Starting
 with ``--safe-mode`` loads none. Plugins listed in a manifest's ``requires``
 load first; when one of them is missing or fails, the dependent plugin is not
 loaded either.
+
+Uninstalling (from the plugin manager) only touches the installation
+directory. A plugin that is not running is deleted at once; a running one is
+listed in ``.pending-uninstall.json`` there and deleted at the next start,
+before plugins load. Folders are first moved into ``.trash``, so a delete that
+stops half way never leaves half a plugin behind.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import importlib.util
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
+import stat
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+import uuid
 
-from PySide6.QtCore import QObject, QPointF, QSettings, QStandardPaths, QTimer, Signal
+from PySide6.QtCore import QLockFile, QObject, QPointF, QSettings, QStandardPaths, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence
 
 from .canvas import HudPanel, OverlayCircle
@@ -34,6 +44,10 @@ ENV_DIRS = "ASTROVIEW_LITE_PLUGINS"
 MAX_FAILURES = 3  # failed callbacks before a plugin is switched off for the session
 MODULE_PREFIX = "astroview_lite_plugin_"
 SHORTCUTS_TEXT = "插件快捷键…"
+PENDING_FILE = ".pending-uninstall.json"  # install-directory folders to delete at the next start
+TRASH_FOLDER = ".trash"  # where folders go just before they are deleted
+LOCK_FILE = ".import.lock"  # the lock plugin_import.install_package takes as well
+RUNNING = ("loaded", "disabled")  # the plugin's code is in this process
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _PORTABLE = QKeySequence.SequenceFormat.PortableText
 _NATIVE = QKeySequence.SequenceFormat.NativeText
@@ -50,7 +64,9 @@ class PluginInfo:
     module: str = ""
     api_version: int | None = None
     requires: list[str] = field(default_factory=list)
-    status: str = "found"  # found, loaded, failed, incompatible, invalid, duplicate, disabled
+    # found, loaded, failed, incompatible, invalid, duplicate, disabled,
+    # uninstalling (its uninstall is pending and its folder could not be deleted at start)
+    status: str = "found"
     error: str = ""
     warnings: list[str] = field(default_factory=list)
     failures: int = 0
@@ -145,6 +161,122 @@ def discover(dirs: list[Path]) -> list[PluginInfo]:
     return found
 
 
+class PluginUninstallError(ValueError):
+    """A plugin could not be uninstalled. The message can be shown to the user."""
+
+
+def _plain_name(name: object) -> bool:
+    return (isinstance(name, str) and name not in ("", ".", "..")
+            and PureWindowsPath(name).name == name and PurePosixPath(name).name == name)
+
+
+def pending_uninstalls(directory: Path) -> list[str]:
+    """Names of the folders in ``directory`` that are to be deleted at the next start."""
+    try:
+        data = json.loads((directory / PENDING_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("cannot read %s: %s", directory / PENDING_FILE, exc)
+        return []
+    names = data.get("folders") if isinstance(data, dict) else None
+    return [name for name in names if _plain_name(name)] if isinstance(names, list) else []
+
+
+def _write_pending(directory: Path, names: list[str]) -> None:
+    path = directory / PENDING_FILE
+    if not names:
+        path.unlink(missing_ok=True)
+        return
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps({"folders": sorted(set(names))}, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(temp, path)
+
+
+@contextmanager
+def _locked(directory: Path, wait_ms: int) -> Iterator[None]:
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(directory / LOCK_FILE))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(wait_ms):
+        raise PluginUninstallError(f"插件目录正被另一个窗口使用，请稍后再试：{directory}")
+    try:
+        yield
+    finally:
+        lock.unlock()
+
+
+def _delete_tree(path: Path) -> None:
+    def writable_then_retry(function, name, _error):
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+
+    handler = {"onexc": writable_then_retry} if sys.version_info >= (3, 12) else {"onerror": writable_then_retry}
+    try:
+        shutil.rmtree(path, **handler)
+    except OSError as exc:  # e.g. a DLL another process still has loaded; tried again at the next start
+        log.warning("could not delete %s: %s", path, exc)
+
+
+def _empty_trash(trash: Path) -> None:
+    try:
+        children = list(trash.iterdir())
+    except OSError:
+        return
+    for child in children:
+        _delete_tree(child)
+    try:
+        trash.rmdir()
+    except OSError:
+        pass
+
+
+def _remove_folder(folder: Path) -> bool:
+    """Delete a plugin folder, or return False when it cannot be moved because a file in it is open.
+
+    A link (or junction) is removed itself; what it points to is left alone.
+    """
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    link = stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    trash = folder.parent / TRASH_FOLDER
+    target = trash / f"{folder.name}-{uuid.uuid4().hex[:8]}"
+    try:
+        if link:
+            os.unlink(folder)
+            return True
+        trash.mkdir(exist_ok=True)
+        os.rename(folder, target)
+    except OSError as exc:
+        log.info("cannot remove %s now: %s", folder, exc)
+        return False
+    _delete_tree(target)  # what stays (a DLL another window has loaded) goes at a later start
+    try:
+        trash.rmdir()
+    except OSError:
+        pass
+    return True
+
+
+def finish_uninstalls(directory: Path) -> None:
+    """At start, before discovery: delete the folders listed for uninstall; keep the ones still in use listed."""
+    if not ((directory / PENDING_FILE).exists() or (directory / TRASH_FOLDER).exists()):
+        return
+    try:
+        with _locked(directory, 0):
+            _empty_trash(directory / TRASH_FOLDER)  # what an earlier start could not delete
+            names = pending_uninstalls(directory)
+            left = [name for name in names if not _remove_folder(directory / name)]
+            if left != names:
+                _write_pending(directory, left)
+    except (OSError, PluginUninstallError) as exc:
+        log.warning("could not finish plugin uninstalls in %s: %s", directory, exc)
+
+
 def _import(info: PluginInfo):
     name = MODULE_PREFIX + info.id
     package = info.folder / info.module / "__init__.py"
@@ -205,6 +337,7 @@ class PluginHost(QObject):
         self._huds: dict[str, HudState] = {}
         self._frame_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
         self._shown_frame: tuple | None = _frame_identity(window.frame)
+        self._started = False  # the first default load finishes pending uninstalls
         window.frameChanged.connect(self._on_frame_changed)
         window.canvas.picked.connect(self._on_picked)
         window.canvas.pickCancelled.connect(self._on_pick_cancelled)
@@ -212,6 +345,11 @@ class PluginHost(QObject):
 
     # ------------------------------------------------------------ loading
     def load(self, dirs: list[Path] | None = None) -> list[PluginInfo]:
+        if dirs is None and not self._started:
+            self._started = True
+            finish_uninstalls(install_directory())
+        directory = install_directory()
+        pending = {(directory / name).resolve() for name in pending_uninstalls(directory)}
         known = {info.folder.resolve() for info in self.plugins}
         claimed = {info.id for info in self.plugins if info.status not in ("invalid", "incompatible", "duplicate")}
         found = []
@@ -224,20 +362,27 @@ class PluginHost(QObject):
                 info.status, info.error = "duplicate", "已有同名插件"
             if info.status == "found":
                 claimed.add(info.id)
+            if folder in pending and info.status == "found":  # others do not load anyway
+                info.status = "uninstalling"
+                info.error = "已登记卸载，但文件夹仍被占用（可能是另一个 AstroView Lite 窗口），下次启动时再删除"
             found.append(info)
-        waiting = [info for info in self.plugins if info.waiting_for_dependencies] if found else []
-        for info in waiting:
-            info.status, info.error, info.waiting_for_dependencies = "found", "", False
         self.plugins.extend(found)
         for info in found:
             if info.status not in ("found",):
                 log.warning("plugin %s not loaded: %s", info.folder, info.error)
+        self._start(found)
+        return self.plugins
+
+    def _start(self, found: list[PluginInfo]) -> None:
+        """Load the new plugins in ``found``, then retry the plugins that waited for a dependency."""
+        waiting = [info for info in self.plugins if info.waiting_for_dependencies] if found else []
+        for info in waiting:
+            info.status, info.error, info.waiting_for_dependencies = "found", "", False
         for info in self._load_order([i for i in [*found, *waiting] if i.status == "found"]):
             self._load_one(info)
         self._add_shortcuts_action()
         self._refresh_enabled()
         self.pluginsChanged.emit()
-        return self.plugins
 
     def import_plugin(self, source: Path) -> list[PluginInfo]:
         """Install a directory or ZIP, then return its plugins and newly loadable dependants."""
@@ -314,6 +459,82 @@ class PluginHost(QObject):
         matches = [info for info in self.plugins if info.id == plugin_id and info.status != "duplicate"]
         return next((info for info in matches if info.status not in ("invalid", "incompatible")),
                     matches[0] if matches else None)
+
+    # -------------------------------------------------------- uninstalling
+    def uninstall_blocker(self, info: PluginInfo) -> str:
+        """Why the manager cannot uninstall ``info``, or "" when it can."""
+        directory = install_directory()
+        try:
+            inside = info.folder.parent.resolve() == directory.resolve()
+        except OSError:
+            inside = False
+        if not inside:
+            return f"该插件不在插件目录 {directory} 中，请关闭程序后手动移除：{info.folder}"
+        return ""
+
+    def uninstall_pending(self, info: PluginInfo) -> bool:
+        """Whether ``info``'s folder is to be deleted at the next start."""
+        directory = install_directory()
+        return (info.status == "uninstalling"
+                or (not self.uninstall_blocker(info) and info.folder.name in pending_uninstalls(directory)))
+
+    def dependants(self, info: PluginInfo) -> list[PluginInfo]:
+        """The plugins that need ``info``, directly or through others."""
+        if self.get(info.id) is not info:
+            return []
+        needed, result = {info.id}, []
+        candidates = [p for p in self.plugins if p is not info and p.status not in ("invalid", "incompatible", "duplicate")]
+        changed = True
+        while changed:
+            changed = False
+            for other in candidates:
+                if other not in result and needed.intersection(other.requires):
+                    result.append(other)
+                    needed.add(other.id)
+                    changed = True
+        return [p for p in candidates if p in result]
+
+    def uninstall(self, info: PluginInfo) -> bool:
+        """Delete ``info``'s folder now, or at the next start when its code is running or a file is in use.
+
+        Returns True when the folder is gone now. Settings (parameters, shortcuts) stay.
+        """
+        blocker = self.uninstall_blocker(info)
+        if blocker:
+            raise PluginUninstallError(blocker)
+        if self.uninstall_pending(info):
+            return False
+        directory = install_directory()
+        try:
+            with _locked(directory, 2000):
+                if info.status not in RUNNING and _remove_folder(info.folder):
+                    self.plugins.remove(info)
+                    removed = True
+                else:
+                    _write_pending(directory, [*pending_uninstalls(directory), info.folder.name])
+                    removed = False
+        except OSError as exc:
+            raise PluginUninstallError(f"无法卸载插件 {info.name or info.id}：{exc}") from exc
+        log.info("plugin %s %s", info.folder, "uninstalled" if removed else "will be uninstalled at the next start")
+        self.pluginsChanged.emit()
+        return removed
+
+    def cancel_uninstall(self, info: PluginInfo) -> None:
+        """Keep ``info`` after all. One whose folder survived a pending uninstall loads now."""
+        directory = install_directory()
+        try:
+            with _locked(directory, 2000):
+                _write_pending(directory, [n for n in pending_uninstalls(directory) if n != info.folder.name])
+        except OSError as exc:
+            raise PluginUninstallError(f"无法撤销卸载：{exc}") from exc
+        if info.status != "uninstalling":
+            self.pluginsChanged.emit()
+        elif self.get(info.id) is info:
+            info.status, info.error = "found", ""
+            self._start([info])
+        else:
+            info.status, info.error = "duplicate", "已有同名插件"
+            self.pluginsChanged.emit()
 
     # ------------------------------------------------------ for PluginContext
     def add_action(self, info: PluginInfo, text: str, callback: Callable[[], None], *,

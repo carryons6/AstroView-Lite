@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QGridLayo
                                QKeySequenceEdit, QLabel, QMessageBox, QPushButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout)
 
-from .plugins import install_directory
+from .plugins import RUNNING, install_directory
 
 _PORTABLE = QKeySequence.SequenceFormat.PortableText
 _NATIVE = QKeySequence.SequenceFormat.NativeText
@@ -23,13 +23,15 @@ class PluginManagerDialog(QDialog):
     """Import portable plugins and show their current status in this viewer."""
 
     STATUS = {"found": "等待加载", "loaded": "已加载", "failed": "加载失败", "incompatible": "版本不兼容",
-              "invalid": "清单无效", "duplicate": "重复", "disabled": "已停用"}
+              "invalid": "清单无效", "duplicate": "重复", "disabled": "已停用", "uninstalling": "重启后卸载"}
+    PENDING = "重启后卸载"
 
     def __init__(self, host, parent=None):
         super().__init__(parent)
         self.host = host
         self.setWindowTitle("插件管理")
         self.resize(660, 350)
+        self._rows: list = []  # the PluginInfo shown in each row
 
         self.listing = QTreeWidget()
         self.listing.setRootIsDecorated(False)
@@ -54,10 +56,13 @@ class PluginManagerDialog(QDialog):
         buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
         self.import_zip = buttons.addButton("导入 ZIP…", QDialogButtonBox.ButtonRole.ActionRole)
         self.import_folder = buttons.addButton("导入文件夹…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.uninstall = buttons.addButton("卸载…", QDialogButtonBox.ButtonRole.ActionRole)
         self.open_folder = buttons.addButton("打开插件目录", QDialogButtonBox.ButtonRole.ActionRole)
         self.import_zip.clicked.connect(self.choose_zip)
         self.import_folder.clicked.connect(self.choose_folder)
+        self.uninstall.clicked.connect(self.toggle_uninstall)
         self.open_folder.clicked.connect(self.open_install_directory)
+        self.listing.itemSelectionChanged.connect(self._update_uninstall)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addWidget(self.listing, 1)
@@ -69,16 +74,77 @@ class PluginManagerDialog(QDialog):
         self.refresh()
 
     def refresh(self):
+        selected = self.selected()
         self.listing.clear()
-        for info in self.host.plugins:
+        self._rows = list(self.host.plugins)
+        for info in self._rows:
             details = "\n".join(filter(None, [info.error, *info.warnings]))
-            item = QTreeWidgetItem([info.name or info.id, self.STATUS.get(info.status, info.status),
+            item = QTreeWidgetItem([info.name or info.id, self._status(info),
                                     "、".join(info.requires), details])
             self.listing.addTopLevelItem(item)
             item.setToolTip(0, f"{info.id}  {info.version}".strip())
             item.setToolTip(3, details)
+            if info is selected:
+                item.setSelected(True)
+                self.listing.setCurrentItem(item)
         self.listing.setVisible(bool(self.host.plugins))
         self.empty.setVisible(not self.host.plugins)
+        self._update_uninstall()
+
+    def _status(self, info) -> str:
+        return self.PENDING if self.host.uninstall_pending(info) else self.STATUS.get(info.status, info.status)
+
+    def selected(self):
+        """The plugin in the selected row, or None."""
+        items = self.listing.selectedItems()
+        index = self.listing.indexOfTopLevelItem(items[0]) if items else -1
+        return self._rows[index] if 0 <= index < len(self._rows) else None
+
+    def _update_uninstall(self):
+        info = self.selected()
+        pending = info is not None and self.host.uninstall_pending(info)
+        blocker = self.host.uninstall_blocker(info) if info is not None else ""
+        self.uninstall.setText("撤销卸载" if pending else "卸载…")
+        self.uninstall.setEnabled(info is not None and not blocker)
+        self.uninstall.setToolTip(blocker or ("保留该插件，下次启动照常加载" if pending
+                                              else "删除所选插件" if info is not None else "先在列表中选择插件"))
+
+    def toggle_uninstall(self):
+        info = self.selected()
+        if info is None:
+            return
+        name = info.name or info.id
+        try:
+            if self.host.uninstall_pending(info):
+                self.host.cancel_uninstall(info)
+                message = f"已撤销卸载“{name}”（{self._status(info)}）。"
+            elif not self.confirm_uninstall(info):
+                return
+            elif self.host.uninstall(info):
+                message = f"已卸载“{name}”。"
+            else:
+                message = f"“{name}”将在下次启动时卸载。关闭所有 AstroView Lite 窗口后重新打开即可完成。"
+        except ValueError as exc:
+            message = str(exc)
+        self.notice.setText(message)
+        self.notice.show()
+
+    def uninstall_question(self, info) -> str:
+        lines = [f"卸载“{info.name or info.id}”？", "", f"将删除文件夹：{info.folder}"]
+        if info.status in RUNNING:
+            lines.append("插件正在运行，下次启动时才删除；在此之前仍可使用，也可以撤销。")
+        dependants = self.host.dependants(info)
+        if dependants:
+            lines.append("依赖它的插件今后也将无法加载：" + "、".join(p.name or p.id for p in dependants))
+        lines.append("插件的参数和快捷键设置会保留，重新安装后继续使用。")
+        return "\n".join(lines)
+
+    def confirm_uninstall(self, info) -> bool:
+        box = QMessageBox(QMessageBox.Icon.Question, "卸载插件", self.uninstall_question(info), parent=self)
+        accept = box.addButton("卸载", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton("取消", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        return box.clickedButton() is accept
 
     def choose_zip(self):
         path, _ = QFileDialog.getOpenFileName(self, "导入插件 ZIP", "", "插件 ZIP (*.zip)")
@@ -108,8 +174,7 @@ class PluginManagerDialog(QDialog):
         except ValueError as exc:
             self.notice.setText(str(exc))
         else:
-            self.notice.setText("、".join(f"{info.name or info.id}（{self.STATUS.get(info.status, info.status)}）"
-                                         for info in imported))
+            self.notice.setText("、".join(f"{info.name or info.id}（{self._status(info)}）" for info in imported))
         self.notice.setVisible(bool(self.notice.text()))
 
 
