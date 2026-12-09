@@ -22,9 +22,15 @@ Experimental extensions of API 1. AstroView Lite 0.2.0: :class:`Hud`,
 :meth:`PluginContext.hud` and :meth:`PluginContext.on_frame_changed`.
 AstroView Lite 0.3.0: :meth:`PluginContext.files`, :meth:`PluginContext.on_files_changed`,
 :meth:`PluginContext.show_file`, :meth:`Overlay.add_cross`,
-:meth:`Overlay.add_line` and dashed circles. The plugin API version stays 1;
-a plugin that needs them checks ``hasattr(context, "files")`` (or
-``"hud"``) and declines to start on an older viewer.
+:meth:`Overlay.add_line` and dashed circles. AstroView Lite 0.3.1: manifest
+``hud`` declaration, :class:`HudEntry`, :meth:`PluginContext.add_menu`,
+``in_context_menu`` on :meth:`PluginContext.add_action`,
+:meth:`PluginContext.set_action_in_context_menu`, :meth:`PluginContext.hud_plugins`,
+:meth:`PluginContext.set_hud_visible`, :meth:`PluginContext.huds_collapsed`,
+:meth:`PluginContext.set_huds_collapsed` and :meth:`PluginContext.on_plugins_changed`.
+The plugin API version stays 1; a plugin that needs them checks
+``hasattr(context, "files")`` (or ``"hud"``, ``"hud_plugins"``) and declines
+to start on an older viewer.
 
 Modules a plugin may import in the portable build: NumPy, Astropy, PySide6's
 QtCore, QtGui, QtWidgets and QtNetwork, and the parts of the standard library
@@ -44,11 +50,11 @@ from . import APP_NAME, __version__ as APP_VERSION
 
 if TYPE_CHECKING:
     import numpy as np
-    from PySide6.QtWidgets import QWidget
+    from PySide6.QtWidgets import QMenu, QWidget
 
 API_VERSION = 1
 __all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplaySnapshot", "FileSequence", "FrameView", "Hud",
-           "Overlay", "PluginContext"]
+           "HudEntry", "Overlay", "PluginContext"]
 
 
 @dataclass(frozen=True)
@@ -180,6 +186,24 @@ class Overlay:
         return self._host.overlay_count(self._info)
 
 
+@dataclass(frozen=True)
+class HudEntry:
+    """A loaded plugin that declared itself as a HUD in ``plugin.json`` (experimental, 0.3.1).
+
+    ``label`` is the display label declared in ``plugin.json`` (or derived from
+    its toggle action, HUD title or plugin name). ``toggle_action`` is the
+    plugin's HUD toggle :class:`QAction`, if any. ``visible`` is whether the
+    plugin currently asks for its HUD panel to be shown (ignoring global HUD
+    collapse).
+    """
+
+    plugin_id: str
+    plugin_name: str
+    label: str
+    toggle_action: QAction | None = None
+    visible: bool = False
+
+
 class Hud:
     """A plugin's information panel in the top-right corner of the image.
 
@@ -256,18 +280,25 @@ class PluginContext:
 
     # ------------------------------------------------------------ actions
     def add_action(self, text: str, callback: Callable[[], None], *, shortcut: str = "",
-                   tip: str = "", needs_image: bool = False, name: str = "") -> QAction:
+                   tip: str = "", needs_image: bool = False, name: str = "",
+                   in_context_menu: bool = True) -> QAction:
         """Add an entry to the image's context menu and the shortcut help.
 
         ``shortcut`` is the default; the user can change it in “插件快捷键…”,
         which is remembered under ``name`` (default: ``text``). A shortcut the
         viewer already uses is dropped with a warning. With ``needs_image`` the
-        action is disabled while nothing is shown. Exceptions from ``callback``
-        are caught and reported; a plugin whose callbacks keep failing is
-        switched off for the session.
+        action is disabled while nothing is shown. With ``in_context_menu=False``
+        (experimental, 0.3.1) the action is omitted from the top-level context
+        menu while keeping its shortcut and remaining available for submenus.
+        Exceptions from ``callback`` are caught and reported; a plugin whose
+        callbacks keep failing is switched off for the session.
         """
         return self._host.add_action(self._info, text, callback, shortcut=shortcut, tip=tip,
-                                     needs_image=needs_image, name=name)
+                                     needs_image=needs_image, name=name, in_context_menu=in_context_menu)
+
+    def add_menu(self, title: str, *, tip: str = "") -> QMenu:
+        """Add a submenu to the image's context menu (experimental, AstroView Lite 0.3.1)."""
+        return self._host.add_menu(self._info, title, tip=tip)
 
     # -------------------------------------------------------- the image
     def snapshot(self) -> DisplaySnapshot | None:
@@ -339,6 +370,31 @@ class PluginContext:
         appears after the call returns, when :meth:`on_frame_changed` fires.
         """
         return self._host.show_file(Path(path))
+
+    # ------------------------------------------- experimental (0.3.1)
+    def hud_plugins(self) -> list[HudEntry]:
+        """Loaded plugins that declared ``hud`` in ``plugin.json``, in load order."""
+        return self._host.hud_plugins()
+
+    def set_hud_visible(self, plugin_id: str, visible: bool) -> bool:
+        """Show or hide a HUD-declared plugin's panel directly; False when not loaded as a HUD."""
+        return self._host.set_hud_visible(plugin_id, bool(visible))
+
+    def huds_collapsed(self) -> bool:
+        """True while all HUD panels on the canvas are temporarily collapsed."""
+        return self._host.huds_collapsed()
+
+    def set_huds_collapsed(self, collapsed: bool) -> None:
+        """Temporarily hide or restore all HUD panels without changing each plugin's own state."""
+        self._host.set_huds_collapsed(self._info, bool(collapsed))
+
+    def set_action_in_context_menu(self, action: QAction, visible: bool) -> None:
+        """Show or fold a plugin action in the top-level context menu without affecting its shortcut."""
+        self._host.set_action_in_context_menu(self._info, action, bool(visible))
+
+    def on_plugins_changed(self, callback: Callable[[], None]) -> None:
+        """Call back after plugins are loaded, imported, disabled or updated."""
+        self._host.on_plugins_changed(self._info, callback)
 
     # ------------------------------------------------- between plugins
     def provide(self, name: str, service: Any) -> None:

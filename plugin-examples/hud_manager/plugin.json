@@ -1,0 +1,8 @@
+{
+  "id": "hud_manager",
+  "name": "HUD 管理",
+  "version": "1.0.0",
+  "api_version": 1,
+  "module": "hud_manager",
+  "description": "将所有声明为 HUD 的插件集中收纳到右键「HUD 管理」选项表中，支持逐项开关、全部显示/隐藏，以及按 Shift+W 暂收或展开画布上的全部 HUD。"
+}

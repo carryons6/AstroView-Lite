@@ -33,9 +33,10 @@ import uuid
 
 from PySide6.QtCore import QLockFile, QObject, QPointF, QSettings, QStandardPaths, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence
+from PySide6.QtWidgets import QMenu
 
 from .canvas import HudPanel, OverlayCircle, OverlayCross, OverlayLine, OverlayShape
-from .plugin_api import API_VERSION, DisplaySnapshot, FileSequence, FrameView, PluginContext
+from .plugin_api import API_VERSION, DisplaySnapshot, FileSequence, FrameView, HudEntry, PluginContext
 from .plugin_import import PluginImportError, install_package
 
 MANIFEST = "plugin.json"
@@ -55,6 +56,14 @@ _NATIVE = QKeySequence.SequenceFormat.NativeText
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class HudDeclaration:
+    """Optional ``hud`` declaration parsed from ``plugin.json``."""
+
+    label: str = ""
+    action: str = ""
+
+
 @dataclass
 class PluginInfo:
     id: str
@@ -64,6 +73,7 @@ class PluginInfo:
     module: str = ""
     api_version: int | None = None
     requires: list[str] = field(default_factory=list)
+    hud: HudDeclaration | None = None
     # found, loaded, failed, incompatible, invalid, duplicate, disabled,
     # uninstalling (its uninstall is pending and its folder could not be deleted at start)
     status: str = "found"
@@ -100,6 +110,20 @@ def default_dirs() -> list[Path]:
     return [*dirs, install_directory()]
 
 
+def _parse_hud_declaration(raw: Any) -> tuple[HudDeclaration | None, str]:
+    if raw is None or raw is False:
+        return None, ""
+    if raw is True:
+        return HudDeclaration(), ""
+    if isinstance(raw, dict):
+        label = raw.get("label", "")
+        action = raw.get("action", "")
+        if not isinstance(label, str) or not isinstance(action, str):
+            return None, "hud 中的 label 和 action 须为字符串"
+        return HudDeclaration(label=label.strip(), action=action.strip()), ""
+    return None, "hud 须为布尔值或包含 label / action 的对象"
+
+
 def read_manifest(folder: Path) -> PluginInfo:
     info = PluginInfo(id=folder.name, folder=folder)
     try:
@@ -117,6 +141,7 @@ def read_manifest(folder: Path) -> PluginInfo:
     api = data.get("api_version")
     info.api_version = api if isinstance(api, int) and not isinstance(api, bool) else None
     requires = data.get("requires", [])
+    hud_decl, hud_error = _parse_hud_declaration(data.get("hud"))
     if not _NAME.fullmatch(info.id) or not _NAME.fullmatch(info.module):
         info.status = "invalid"
         info.error = "id 和 module 须为小写字母开头，只含小写字母、数字和下划线"
@@ -127,8 +152,11 @@ def read_manifest(folder: Path) -> PluginInfo:
         info.error = f"需要插件 API {info.api_version}，本程序提供 {API_VERSION}"
     elif not (isinstance(requires, list) and all(isinstance(r, str) and _NAME.fullmatch(r) for r in requires)):
         info.status, info.error = "invalid", "requires 须为插件 id 列表"
+    elif hud_error:
+        info.status, info.error = "invalid", hud_error
     else:
         info.requires = list(dict.fromkeys(requires))
+        info.hud = hud_decl
     return info
 
 
@@ -335,8 +363,12 @@ class PluginHost(QObject):
         self._overlays: dict[tuple, dict[str, list[OverlayShape]]] = {}
         self._overlay_frame: tuple | None = _frame_identity(window.frame)  # the frame whose shapes are shown
         self._huds: dict[str, HudState] = {}
+        self._huds_collapsed = False
+        self._huds_collapsed_by: str | None = None
+        self._hidden_menu_actions: dict[str, set[QAction]] = {}
         self._frame_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
         self._files_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
+        self._plugins_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
         self._shown_frame: tuple | None = _frame_identity(window.frame)
         self._started = False  # the first default load finishes pending uninstalls
         window.frameChanged.connect(self._on_frame_changed)
@@ -344,6 +376,7 @@ class PluginHost(QObject):
         window.canvas.picked.connect(self._on_picked)
         window.canvas.pickCancelled.connect(self._on_pick_cancelled)
         window.canvas.hudClicked.connect(self._on_hud_clicked)
+        self.pluginsChanged.connect(self._on_plugins_changed)
 
     # ------------------------------------------------------------ loading
     def load(self, dirs: list[Path] | None = None) -> list[PluginInfo]:
@@ -540,13 +573,17 @@ class PluginHost(QObject):
 
     # ------------------------------------------------------ for PluginContext
     def add_action(self, info: PluginInfo, text: str, callback: Callable[[], None], *,
-                   shortcut: str = "", tip: str = "", needs_image: bool = False, name: str = "") -> QAction:
+                   shortcut: str = "", tip: str = "", needs_image: bool = False, name: str = "",
+                   in_context_menu: bool = True) -> QAction:
         action = QAction(text, self.window)
+        hidden = not bool(in_context_menu)
         action.setProperty("needsImage", bool(needs_image))
         action.setProperty("pluginId", info.id)
         action.setProperty("actionName", name or text)
         action.setProperty("defaultShortcut", QKeySequence(shortcut).toString(_PORTABLE) if shortcut else "")
         action.setProperty("tip", tip or text)
+        action.setProperty("defaultContextMenuHidden", hidden)
+        action.setProperty("contextMenuHidden", hidden)
         stored = self.settings.value(self.shortcut_key(action))
         wanted = shortcut if stored is None else str(stored)
         error = self.apply_shortcut(action, wanted)
@@ -557,6 +594,46 @@ class PluginHost(QObject):
         self.window.plugin_actions.append(action)
         info.actions.append(action)
         return action
+
+    def add_menu(self, info: PluginInfo, title: str, *, tip: str = "") -> QMenu:
+        menu = QMenu(str(title), self.window)
+        menu.setToolTipsVisible(True)
+        action = menu.menuAction()
+        action.setProperty("pluginId", info.id)
+        action.setProperty("needsImage", False)
+        action.setProperty("tip", tip or str(title))
+        action.setProperty("defaultContextMenuHidden", False)
+        action.setProperty("contextMenuHidden", False)
+        action.setToolTip(tip or str(title))
+        self.window.plugin_actions.append(action)
+        info.actions.append(action)
+        return menu
+
+    def set_action_in_context_menu(self, info: PluginInfo, action: QAction, visible: bool) -> None:
+        if action not in self.window.plugin_actions or action is self.shortcuts_action:
+            raise ValueError("只能控制已注册的插件菜单项")
+        hidden = self._hidden_menu_actions.setdefault(info.id, set())
+        if visible:
+            hidden.discard(action)
+            if not hidden:
+                self._hidden_menu_actions.pop(info.id, None)
+        else:
+            hidden.add(action)
+        self._sync_action_menu_visibility(action)
+
+    def _sync_action_menu_visibility(self, action: QAction) -> None:
+        default_hidden = bool(action.property("defaultContextMenuHidden"))
+        hidden_by_plugin = any(action in actions for actions in self._hidden_menu_actions.values())
+        action.setProperty("contextMenuHidden", default_hidden or hidden_by_plugin)
+
+    def _release_menu_controls(self, info: PluginInfo) -> None:
+        released = self._hidden_menu_actions.pop(info.id, set())
+        for action in released:
+            self._sync_action_menu_visibility(action)
+        if self._huds_collapsed_by == info.id:
+            self._huds_collapsed = False
+            self._huds_collapsed_by = None
+            self._refresh_all_huds()
 
     def snapshot(self) -> DisplaySnapshot | None:
         return self.window.display_snapshot()
@@ -701,18 +778,82 @@ class PluginHost(QObject):
     def hud_state(self, plugin_id: str) -> HudState | None:
         return self._huds.get(plugin_id)
 
+    def _hud_toggle_action(self, info: PluginInfo) -> QAction | None:
+        actions = [a for a in info.actions if a.menu() is None]
+        if info.hud is not None and info.hud.action:
+            for action in actions:
+                if action.property("actionName") == info.hud.action:
+                    return action
+            return None
+        checkable = [a for a in actions if a.isCheckable()]
+        for action in checkable:
+            name = str(action.property("actionName") or "").lower()
+            if name in ("hud", "toggle_hud") or "hud" in name or "hud" in action.text().lower():
+                return action
+        if len(checkable) == 1:
+            return checkable[0]
+        return None
+
+    def hud_plugins(self) -> list[HudEntry]:
+        entries: list[HudEntry] = []
+        for info in self.plugins:
+            if info.status != "loaded" or info.hud is None:
+                continue
+            toggle = self._hud_toggle_action(info)
+            state = self._huds.get(info.id)
+            label = (info.hud.label
+                     or (toggle.text() if toggle is not None else "")
+                     or (state.title if state is not None and state.title else "")
+                     or info.name or info.id)
+            entries.append(HudEntry(
+                plugin_id=info.id,
+                plugin_name=info.name or info.id,
+                label=label,
+                toggle_action=toggle,
+                visible=bool(state is not None and state.visible),
+            ))
+        return entries
+
+    def set_hud_visible(self, plugin_id: str, visible: bool) -> bool:
+        info = self.get(plugin_id)
+        if info is None or info.status != "loaded" or info.hud is None:
+            return False
+        self.hud_update(info, visible=bool(visible))
+        return True
+
+    def huds_collapsed(self) -> bool:
+        return self._huds_collapsed
+
+    def set_huds_collapsed(self, info: PluginInfo, collapsed: bool) -> None:
+        collapsed = bool(collapsed)
+        if self._huds_collapsed == collapsed:
+            if collapsed:
+                self._huds_collapsed_by = info.id
+            return
+        self._huds_collapsed = collapsed
+        self._huds_collapsed_by = info.id if collapsed else None
+        self._refresh_all_huds()
+
+    def _refresh_all_huds(self) -> None:
+        for info in self.plugins:
+            if info.id in self._huds:
+                self._show_hud(info)
+
     def on_frame_changed(self, info: PluginInfo, callback: Callable[[], None]) -> None:
         self._frame_callbacks.append((info, callback))
 
     def on_files_changed(self, info: PluginInfo, callback: Callable[[], None]) -> None:
         self._files_callbacks.append((info, callback))
 
+    def on_plugins_changed(self, info: PluginInfo, callback: Callable[[], None]) -> None:
+        self._plugins_callbacks.append((info, callback))
+
     def _show_hud(self, info: PluginInfo) -> None:
-        """Put the plugin's panel on the canvas, or take it off when hidden or the plugin is not running."""
+        """Put the plugin's panel on the canvas, or take it off when hidden, collapsed or not running."""
         state = self._huds.get(info.id)
         panel = None
         # "found": still registering; a failure there removes the panel again (_unload).
-        if state is not None and state.visible and info.status in ("found", "loaded"):
+        if not self._huds_collapsed and state is not None and state.visible and info.status in ("found", "loaded"):
             order = next((i for i, other in enumerate(self.plugins) if other is info), len(self.plugins))
             panel = HudPanel(state.title, state.rows, order, state.on_click is not None)
         self.window.canvas.set_hud(info.id, panel)
@@ -729,7 +870,7 @@ class PluginHost(QObject):
     def plugin_shortcut_actions(self) -> list[QAction]:
         """Plugin actions whose shortcut the user may change."""
         return [action for info in self.plugins if info.status in ("loaded", "disabled")
-                for action in info.actions]
+                for action in info.actions if action.menu() is None]
 
     def shortcut_owner(self, sequence: QKeySequence, exclude: QAction | None = None) -> str:
         """The name of the action using ``sequence`` in this window, or ""."""
@@ -798,20 +939,29 @@ class PluginHost(QObject):
                 info.status = "disabled"
                 for action in info.actions:
                     action.setEnabled(False)
+                self._release_menu_controls(info)
                 if self._pick is not None and self._pick[0] is info:
                     self.window.canvas.cancel_pick()
                 self._show_hud(info)  # removes the panel
+                self.pluginsChanged.emit()
                 self.toast(f"插件“{info.name}”多次出错，本次运行中已停用")
             else:
                 self.toast(f"插件“{info.name}”出错：{exc}")
 
     def _unload(self, info: PluginInfo) -> None:
         """Undo what a plugin did before its registration failed."""
+        self._release_menu_controls(info)
         for action in info.actions:
-            self.window.removeAction(action)
+            for hidden in self._hidden_menu_actions.values():
+                hidden.discard(action)
+            menu = action.menu()
+            if menu is not None:
+                menu.deleteLater()
+            else:
+                self.window.removeAction(action)
+                action.deleteLater()
             if action in self.window.plugin_actions:
                 self.window.plugin_actions.remove(action)
-            action.deleteLater()
         info.actions.clear()
         for name in [n for n, (owner, _) in self.services.items() if owner == info.id]:
             del self.services[name]
@@ -822,6 +972,11 @@ class PluginHost(QObject):
         self.window.canvas.set_hud(info.id, None)
         self._frame_callbacks = [(owner, cb) for owner, cb in self._frame_callbacks if owner is not info]
         self._files_callbacks = [(owner, cb) for owner, cb in self._files_callbacks if owner is not info]
+        self._plugins_callbacks = [(owner, cb) for owner, cb in self._plugins_callbacks if owner is not info]
+
+    def _on_plugins_changed(self) -> None:
+        for info, callback in list(self._plugins_callbacks):
+            self._call(info, callback)
 
     def _on_files_changed(self) -> None:
         for info, callback in list(self._files_callbacks):

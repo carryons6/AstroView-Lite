@@ -448,6 +448,90 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual([a.shortcut().toString() for a in info.actions], ["M", "Shift+M", ""])
         self.assertEqual(info.warnings, [])
 
+    def test_only_new_successful_sep_picks_join_the_track_when_enabled(self):
+        truth = write_sequence(self.dir / "seq", count=4)
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        api = self.tracker.centroid
+        action = self.host.get("sep_centroid").actions[0]
+        self.tracker.open_panel()
+        link = self.tracker.panel.sep_picks_check
+        self.assertFalse(link.isChecked())
+
+        def q_pick(x, y):
+            action.trigger()
+            self.assertTrue(self.canvas.is_picking())
+            self.canvas.picked.emit(QPointF(x + 0.5, self.window.frame.height - y - 0.5))
+            return api.last()
+
+        self.assertTrue(q_pick(*truth[frames[0]]).ok)
+        self.assertFalse(self.tracker.positions)
+        link.click()
+        self.assertFalse(self.tracker.positions)  # enabling does not import an old result
+        self.assertTrue(self.tracker._read_settings()["link_sep_picks"])
+        module = sys.modules[type(api).__module__]
+        with mock.patch.object(module, "measure", wraps=module.measure) as measure:
+            result = q_pick(*truth[frames[0]])
+            self.assertEqual(measure.call_count, 1)
+        point = self.tracker.positions[frames[0]]
+        self.assertEqual((point.kind, point.x, point.y, point.r50, point.snr),
+                         ("click", result.x, result.y, result.r50, result.snr))
+        self.assertEqual((point.hdu, point.plane), (self.window.frame.hdu_index, self.window.frame.plane))
+        self.assertFalse(q_pick(5, 5).ok)
+        self.assertIs(self.tracker.positions[frames[0]], point)
+        replacement = q_pick(130, 95)
+        self.assertTrue(replacement.ok)
+        self.assertEqual(len(self.tracker.positions), 1)
+        self.assertEqual(self.tracker.positions[frames[0]].x, replacement.x)
+        self.assertTrue(q_pick(*truth[frames[0]]).ok)
+        for path in frames[1:3]:
+            self.go(path)
+            self.assertTrue(q_pick(*truth[path]).ok)
+        self.assertTrue(self.tracker.solution.ok)
+        self.tracker.new_track()
+        self.go(frames[1])  # restores the successful SEP result from this frame
+        self.assertTrue(api.last().ok)
+        self.assertTrue(api.remeasure().ok)
+        self.assertFalse(self.tracker.positions)
+        link.click()
+        self.assertTrue(q_pick(*truth[frames[1]]).ok)
+        self.assertFalse(self.tracker.positions)
+
+    def test_m_mark_updates_sep_hud_without_changing_sep_circles(self):
+        truth = write_sequence(self.dir / "seq", count=3)
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        api = self.tracker.centroid
+        hud = self.host.get("sep_hud").actions[0]
+        hud.trigger()
+        api.pick(130, 95)  # a reference star measured separately
+        saved = list(self.canvas.overlay("sep_centroid"))
+        self.assertEqual(len(saved), 1)
+        self.tracker.open_panel()
+        self.tracker.panel.sep_picks_check.setChecked(True)
+        module = sys.modules[type(api).__module__]
+        with mock.patch.object(module, "measure", wraps=module.measure) as measure:
+            self.tracker.mark_action.trigger()
+            x, y = truth[frames[0]]
+            self.canvas.picked.emit(QPointF(x + 0.5, self.window.frame.height - y - 0.5))
+            self.assertEqual(measure.call_count, 1)
+        point = self.tracker.positions[frames[0]]
+        result = api.last()
+        self.assertEqual((point.x, point.y, point.snr), (result.x, result.y, result.snr))
+        self.assertEqual(dict(self.canvas.hud("sep_hud").rows)["X"], f"{point.x + 1:.3f}")
+        self.assertEqual(self.canvas.overlay("sep_centroid"), saved)
+        self.go(frames[1])
+        self.assertIsNone(api.last())
+        self.go(frames[0])
+        self.assertIs(api.last(), result)
+        self.assertTrue(api.remeasure().ok)
+        self.assertEqual(self.canvas.overlay("sep_centroid"), saved)
+        manual = self.tracker.mark(5, 5)
+        self.assertEqual(manual.kind, "manual")
+        self.assertFalse(api.last().ok)
+        self.assertEqual(dict(self.canvas.hud("sep_hud").rows)["原因"], api.last().reason)
+        self.assertEqual(self.canvas.overlay("sep_centroid"), saved)
+
     def test_mark_skip_predict_and_refine(self):
         truth = write_sequence(self.dir / "seq")
         frames = list(truth)
@@ -836,11 +920,11 @@ class TrackerTests(unittest.TestCase):
             mt.register(context)
         context = mock.Mock()
         context.service.side_effect = LookupError("none")
-        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.4.0"):
+        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.5.0"):
             mt.register(context)
         context.service.side_effect = None
-        context.service.return_value = mock.Mock(spec=["measure_at"])  # sep_centroid 1.3.0
-        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.4.0"):
+        context.service.return_value = mock.Mock(spec=["measure_at", "refine_at"])  # sep_centroid 1.4.0
+        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.5.0"):
             mt.register(context)
 
 

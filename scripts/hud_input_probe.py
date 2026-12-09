@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 import traceback
 
-from PySide6.QtCore import QEvent, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QFont, QFontDatabase, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
@@ -40,9 +40,9 @@ def register(context):
                 finish()
         QTimer.singleShot(ms, guarded)
 
-    def key(code, text):
+    def key(code, text, modifiers=Qt.KeyboardModifier.NoModifier):
         for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
-            app.sendEvent(canvas, QKeyEvent(kind, code, Qt.KeyboardModifier.NoModifier, text))
+            app.sendEvent(canvas, QKeyEvent(kind, code, modifiers, text))
 
     def click(position):
         left = Qt.MouseButton.LeftButton
@@ -59,6 +59,37 @@ def register(context):
         result[label + "_hud_rows"] = rows
         assert canvas.grab().save(str(evidence / f"hud-{label}.png"))
 
+    def verify_track_link():
+        tracker = context.service("moving_target")
+        assert not tracker.positions and not tracker.settings["link_sep_picks"]
+        panel.close()
+        tracker.panel_action.trigger()
+        tracker.panel.sep_picks_check.click()
+        tracker.panel.close()
+        window.activateWindow()
+        canvas.setFocus()
+        app.processEvents()
+
+        key(Qt.Key.Key_Q, "q")
+        assert canvas.is_picking() and "sep_hud" in dict(canvas.hud_rects())
+        click(canvas.image_to_widget(QPointF(47.5, window.frame.height - 36.5)))
+        measured = api.last()
+        point = tracker.positions[window.frame.path]
+        assert measured.ok and (point.x, point.y, point.snr) == (measured.x, measured.y, measured.snr)
+        sep_marks = list(canvas.overlay("sep_centroid"))
+        tracker.new_track()
+
+        key(Qt.Key.Key_M, "m")
+        assert canvas.is_picking()
+        click(canvas.image_to_widget(QPointF(44.5, window.frame.height - 36.5)))
+        marked = api.last()
+        point = tracker.positions[window.frame.path]
+        assert marked.ok and marked is not measured
+        assert (point.x, point.y, point.snr) == (marked.x, marked.y, marked.snr)
+        assert dict(canvas.hud("sep_hud").rows)["X"] == f"{point.x + 1:.3f}"
+        assert canvas.overlay("sep_centroid") == sep_marks
+        result["sepTrackLink"] = {"qRecorded": True, "mUpdatedHud": True}
+
     def after_edit():
         if api.last().params["detect_sigma"] != 2:
             later(after_edit)
@@ -66,6 +97,30 @@ def register(context):
         assert len(canvas.overlay("sep_centroid")) == 1
         record("edited")
         assert panel.grab().save(str(evidence / "parameters-2sigma.png"))
+        panel.close()
+        window.activateWindow()
+        canvas.setFocus()
+        app.processEvents()
+        try:  # only bundles that ship hud_manager; plugin_acceptance.py then requires this check
+            manager = context.service("hud_manager")
+        except LookupError:
+            manager = None
+        if manager is not None:
+            top_texts = [a.text() for a in window.context_menu(QPoint(10, 10)).actions()]
+            assert "HUD 管理" in top_texts and "SEP HUD" not in top_texts and "移动目标 HUD" not in top_texts, top_texts
+            assert {e.plugin_id for e in manager.entries()} == {"sep_hud", "moving_target"}
+            key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
+            assert manager.is_collapsed() and "sep_hud" not in dict(canvas.hud_rects())
+            key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
+            assert (not manager.is_collapsed()) and "sep_hud" in dict(canvas.hud_rects())
+            key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
+            assert manager.is_collapsed()
+            key(Qt.Key.Key_Q, "q")
+            assert (not manager.is_collapsed()) and "sep_hud" in dict(canvas.hud_rects()) and canvas.is_picking()
+            key(Qt.Key.Key_Escape, "")
+            result["hudManager"] = {"entries": [e.plugin_id for e in manager.entries()], "folded": True,
+                                    "collapseRestored": True, "qRestored": True}
+        verify_track_link()
         result["ok"] = True
         finish()
 
@@ -98,10 +153,9 @@ def register(context):
         assert not dict(canvas.hud_rects()).get("sep_hud")
         key(Qt.Key.Key_Q, "q")
         assert canvas.is_picking()
+        assert "sep_hud" in dict(canvas.hud_rects())
         click(canvas.image_to_widget(QPointF(47.5, window.frame.height - 36.5)))
         assert api.last().ok and len(canvas.overlay("sep_centroid")) == 1
-        key(Qt.Key.Key_W, "w")
-        assert "sep_hud" in dict(canvas.hud_rects())
         record("default")
         later(show_parameters)
 

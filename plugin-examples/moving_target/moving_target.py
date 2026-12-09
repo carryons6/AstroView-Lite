@@ -81,7 +81,7 @@ KIND_TEXT = {"click": "单击", "manual": "手动", "auto": "自动"}
 DEFAULTS = {
     "model": "auto", "robust": True, "clip": CLIP_SIGMAS, "coords": "pixel", "time_mode": "auto", "time_key": "DATE-OBS",
     "time_meaning": "start", "time_unit": "auto", "exposure_key": "EXPTIME",
-    "auto": False, "winpos": True, "radius": 8.0, "hud": True,
+    "auto": False, "winpos": True, "radius": 8.0, "hud": True, "link_sep_picks": False,
 }
 _CHOICES = {"model": MODELS, "coords": COORDS, "time_mode": TIME_MODES, "time_meaning": MEANINGS, "time_unit": UNITS}
 
@@ -953,6 +953,10 @@ class MovingTargetTracker:
         if callable(getattr(context, "on_files_changed", None)):
             context.on_files_changed(self._files_changed)
         self.refresh()
+        unsubscribe = centroid.subscribe_picks(self._on_sep_pick)
+        parent = context.dialog_parent()
+        if parent is not None:
+            parent.destroyed.connect(unsubscribe)
 
     # ------------------------------------------------------------ settings
     def _read_settings(self) -> dict:
@@ -966,10 +970,15 @@ class MovingTargetTracker:
 
     def update_settings(self, changes: dict) -> None:
         updated = check_settings({**self.settings, **changes})
-        if updated == self.settings:
+        changed = {key for key in updated if updated[key] != self.settings[key]}
+        if not changed:
             return
         self.settings = updated
         self.context.set_setting(SETTINGS_KEY, json.dumps(updated))
+        if changed == {"link_sep_picks"}:
+            if self.panel is not None and self.panel.isVisible():
+                self.panel.refresh()
+            return
         self.hud_action.setChecked(updated["hud"])
         self.solution = self._solve()
         self._detect_here()  # a new prediction, method or radius: try the frame shown again (自动优化 only)
@@ -1024,12 +1033,19 @@ class MovingTargetTracker:
         frame = self.context.frame()
         if frame is None or not frame.is_fits or frame.data is None:
             return None
-        result = self.centroid.measure_at(frame.data, x, y)
+        result = self.centroid.measure_current(x, y)
+        return self._record_mark(frame, result) if result is not None else None
+
+    def _on_sep_pick(self, frame, result) -> None:
+        if self.settings["link_sep_picks"] and result is not None and result.ok:
+            self._record_mark(frame, result)
+
+    def _record_mark(self, frame, result) -> Position:
         if result.ok:
             position = Position(frame.path, result.x, result.y, "click", hdu=frame.hdu, plane=frame.plane,
                                 radius=result.radius(), snr=result.snr, r50=result.r50)
         else:
-            position = Position(frame.path, float(x), float(y), "manual", hdu=frame.hdu, plane=frame.plane)
+            position = Position(frame.path, *result.click, "manual", hdu=frame.hdu, plane=frame.plane)
             self.context.toast(f"未找到源，按单击位置记录（{result.reason}）")
         self.positions[frame.path] = self._set_world(position, frame.wcs)
         self.dismissed.discard(frame.path)
@@ -1579,6 +1595,9 @@ class TrackPanel(QDialog):
         form.addRow("模型", model_row)
         form.addRow("坐标", self.coords_combo)
         form.addRow("位置", self.count_label)
+        self.sep_picks_check = QCheckBox("SEP 测量加入轨迹", self)
+        self.sep_picks_check.setToolTip("用“测量质心”（默认 Q）单击成功后，将质心坐标记为本帧的轨迹点")
+        form.addRow("取点", self.sep_picks_check)
         root.addWidget(model_box)
 
         time_box = QGroupBox("曝光时刻", self)
@@ -1660,6 +1679,7 @@ class TrackPanel(QDialog):
         for edit in (self.key_edit, self.exposure_edit):
             edit.editingFinished.connect(self._controls_changed)
         self.auto_check.toggled.connect(self._controls_changed)
+        self.sep_picks_check.toggled.connect(self._controls_changed)
         self.robust_check.toggled.connect(self._controls_changed)
         self.clip_spin.valueChanged.connect(self._controls_changed)
         self.winpos_check.toggled.connect(self._controls_changed)
@@ -1691,7 +1711,7 @@ class TrackPanel(QDialog):
             "time_meaning": self.meaning_combo.currentData(), "time_unit": self.unit_combo.currentData(),
             "exposure_key": self.exposure_edit.text(), "auto": self.auto_check.isChecked(),
             "winpos": self.winpos_check.isChecked(), "radius": self.radius_spin.value(),
-            "hud": self.hud_check.isChecked(),
+            "hud": self.hud_check.isChecked(), "link_sep_picks": self.sep_picks_check.isChecked(),
         })
 
     def _sync_controls(self) -> None:
@@ -1704,6 +1724,7 @@ class TrackPanel(QDialog):
             if not edit.hasFocus():  # keep what the user is typing
                 edit.setText(s[key])
         self.auto_check.setChecked(s["auto"])
+        self.sep_picks_check.setChecked(s["link_sep_picks"])
         self.robust_check.setChecked(s["robust"])
         self.clip_spin.setValue(s["clip"])
         self.clip_spin.setEnabled(s["robust"])
@@ -1831,9 +1852,10 @@ def register(context):
     try:
         centroid = context.service("sep_centroid")
     except LookupError as exc:
-        raise RuntimeError("需要 sep_centroid 1.4.0 或更新") from exc
-    if not all(callable(getattr(centroid, name, None)) for name in ("measure_at", "refine_at")):
-        raise RuntimeError("需要 sep_centroid 1.4.0 或更新")
+        raise RuntimeError("需要 sep_centroid 1.5.0 或更新") from exc
+    methods = ("measure_at", "refine_at", "measure_current", "subscribe_picks")
+    if not all(callable(getattr(centroid, name, None)) for name in methods):
+        raise RuntimeError("需要 sep_centroid 1.5.0 或更新")
     tracker = MovingTargetTracker(context, centroid)
     context.provide("moving_target", tracker)
     return tracker

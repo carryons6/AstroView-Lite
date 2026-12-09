@@ -1,9 +1,9 @@
 {
   "id": "sep_centroid",
   "name": "SEP 质心",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "api_version": 1,
   "module": "sep_centroid",
   "requires": ["sep_base"],
-  "description": "按 Q（可在“插件快捷键…”中更改）后单击目标，用 SEP 的窗口质心（winpos）重新定位，并在目标上画绿色圆圈。"
+  "description": "按 Q 开始 SEP 质心测量并显示已安装的 SEP HUD，单击目标以 winpos 定位并画圈。移动目标面板可将这次测量加入轨迹。"
 }

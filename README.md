@@ -1,4 +1,4 @@
-# AstroView Lite 0.3.0
+# AstroView Lite 0.3.1
 
 只用来看图的 FITS / 图像查看器。打开、缩放、平移、翻看，不做测光、找星和项目管理。
 
@@ -6,7 +6,7 @@
 
 ### 便携版（Windows，无需安装 Python）
 
-解压 `AstroViewLite-0.3.0-win64-portable.zip`，双击 `AstroViewLite\AstroViewLite.exe`。不写安装信息，整个文件夹可以移动、拷到 U 盘或别的电脑上使用；`_internal` 文件夹必须留在 exe 旁边。
+解压 `AstroViewLite-0.3.1-win64-portable.zip`，双击 `AstroViewLite\AstroViewLite.exe`。不写安装信息，整个文件夹可以移动、拷到 U 盘或别的电脑上使用；`_internal` 文件夹必须留在 exe 旁边。
 
 设置（最近打开、上次目录、拉伸/范围/反色、窗口位置）保存在 exe 旁的 `AstroViewLite.ini`，随文件夹一起带走；删除它即恢复默认。文件夹不可写时（例如放在 `C:\Program Files` 下）改存注册表 `HKCU\Software\AstroView`。
 
@@ -106,10 +106,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
 - `png_export`（导出显示图像）：右键菜单“导出显示图像…”或 `Ctrl+E`，把屏幕上的图像按当前拉伸、显示范围、反色、对比度和亮度导出为全分辨率 PNG，方向与屏幕一致，不含光标、标记、HUD 等叠加。
 - `sep_base`（SEP 基础库）：为其他插件提供 SEP。外部插件包将编译模块放在 `sep_base/vendor` 下，许可证与来源见 `sep_base/licenses`。
 - `sep_centroid`（SEP 质心，需要 `sep_base`）：按 `Q` 后单击目标，用 SEP 的窗口质心（`sep.winpos`）重新定位，并在目标上画绿色圆圈，半径默认为 3 倍半光半径（约 1.5 FWHM）；再按 `Q` 或 `Esc` 取消。圆圈与所在的图像（文件、HDU、平面）绑定：切换到其他图像再切回，圆圈和 HUD 中的上次结果仍在，关闭程序后清空。右键菜单“清除质心标记”只删除当前图像上的圆圈。只适用于 FITS 图像。1.1.0 起支持可调参数并自动保存；移除 `sep_hud` 后质心测量照常工作并沿用已保存的参数。1.3.0 起向其他插件提供不画圈的测量，1.4.0 起还提供从已知位置直接用 `sep.winpos` 求质心（不先做源提取），均供 `moving_target` 使用。
-- `sep_hud`（SEP HUD 与参数，需要 `sep_centroid` 1.1.0 及主程序 0.2.0 或更新）：按 `W` 开关画布右上角的半透明 HUD（默认隐藏，记住开关状态），显示当前 SEP 参数和上次测量结果（质心 FITS 坐标与 WCS RA/Dec、r50/FWHM、椭圆参数、峰值、背景与 rms、孔径流量与 SNR、winpos 收敛状态与耗时，或失败原因）；单击 HUD 或按 `Shift+Q` 打开非模态“SEP 参数”面板，修改后 200 ms 自动在上次单击位置重测并刷新圆圈与 HUD，提供“恢复默认”并记住面板位置。HUD 不进入 PNG 导出。
+- `sep_hud`（SEP HUD 与参数，需要 `sep_centroid` 1.1.0 及主程序 0.2.0 或更新）：配合 `sep_centroid` 1.5.0，按 `Q` 开始测量就会展开画布右上角的 HUD。按 `W` 可随时开关，例如临时收起 HUD 以单击被遮挡的目标。HUD 显示当前 SEP 参数和上次测量结果（质心 FITS 坐标与 WCS RA/Dec、r50/FWHM、椭圆参数、峰值、背景与 rms、孔径流量与 SNR、winpos 收敛状态与耗时，或失败原因）。单击 HUD 或按 `Shift+Q` 打开非模态“SEP 参数”面板，修改后 200 ms 自动在上次单击的位置重测，提供“恢复默认”并记住面板位置。HUD 不进入 PNG 导出。
 
-- `moving_target`（移动目标，需要 `sep_centroid` 1.4.0 及主程序 0.3.0 或更新）：在 ←/→ 翻看的文件序列中逐帧标出移动目标，按轨迹模型预测它在其他帧中的位置。只适用于 FITS 图像。
+- `moving_target`（移动目标，需要 `sep_centroid` 1.5.0 及主程序 0.3.0 或更新）：在 ←/→ 翻看的文件序列中逐帧标出移动目标，按轨迹模型预测它在其他帧中的位置。只适用于 FITS 图像。
   - **标记**　按 `M` 后单击目标，用 SEP 窗口质心定位（参数与 SEP 质心共用）；找不到源时按单击位置记录，标为“手动”。每个文件记一个位置，再标一次即替换。
+  - **与 SEP 测量联动**　按 `Q` 会先展开右侧 SEP HUD，再单击目标测量。按 `Shift+M` 打开移动目标面板，勾选“SEP 测量加入轨迹”（默认关闭，记住选择），之后每次 Q 单击成功都会将同一次测量的质心记为当前帧的轨迹点。同帧再次测量成功会替换该点，测量失败会保留已有点。用 `M` 标记时，SEP HUD 也会同步本次测量结果或失败原因。`W` 可随时开关 SEP HUD。
   - **面板**　按 `Shift+M` 或单击 HUD 打开。打开单张 FITS 时，目录扫描完成后帧表会自动补齐。面板显示已选位置数和所选模型最少需要的数量，不足时不给预测。坐标可选像素（要求各帧已对齐）或天球（按各帧自己的 WCS 换算，适合指向有变化的序列，参与拟合的帧须有天球 WCS）。
   - **轨迹模型**　目标一般沿直线运动，默认的“自动”只在直线模型之间选择：
     - 自动（默认，至少 2 个位置）：按直线匀速拟合；位置不少于 4 个且 BIC 以很强的证据（差值超过 10）支持加速度时，改用直线变速。HUD 和面板显示当前选中的是哪一个。
@@ -130,10 +131,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
   - 轨迹只保留到程序关闭；面板中的选项自动保存。“新轨迹”清除全部位置。
 
 - `observatory_sites`（观测站站址）：为其他插件提供只读站址目录。姚安测站的经度 101.18167°E、纬度 25.52694°N、海拔 2015 m 来自 `D:\JHGI` 中 `YaoAn-01` FITS 头的 `LONGITUD`、`LATITUDE` 和 `ALTITUDE`。
+- `hud_manager`（HUD 管理，需要主程序 0.3.1 或更新）：将所有在 `plugin.json` 中声明了 `"hud"` 的插件（当前包括 `sep_hud` 1.1.0 与 `moving_target` 1.2.0，以及任何新开发的 HUD 插件）集中收纳进右键菜单的 **HUD 管理** 子菜单。各插件原有的 HUD 开关项会从一级右键菜单收纳到该子菜单内，同时保留原有快捷键（如 `W`）并在“插件快捷键…”和 `F1` 帮助中照常显示；非 HUD 操作（如“SEP 参数…”、“标记移动目标”、“移动目标面板…”）仍留在一级右键菜单。子菜单提供逐项勾选、**全部显示**、**全部隐藏**，以及 **暂收全部 HUD**（默认 `Shift+W`，临时收起画布上所有 HUD 而不改动各项勾选状态；再次按 `Shift+W` 恢复，或在暂收时新开某项 HUD 自动展开）。
 
 插件的快捷键可以在右键菜单“插件快捷键…”中更改或清除，下次启动仍然有效。
 
-插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。0.3.0 新增文件列表与跳帧（`files()`、`show_file()`）以及十字、折线和虚线圆叠加。支持 `on_files_changed()` 的主程序还会通知插件文件列表已就绪或已变更。便携版中插件可以使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块，其他库须由插件自带，编译模块须与程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。插件可在 `plugin.json` 的 `requires` 中列出它依赖的插件，依赖缺失或加载失败时它也不加载。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
+插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。0.3.0 新增文件列表与跳帧（`files()`、`show_file()`）以及十字、折线和虚线圆叠加。支持 `on_files_changed()` 的主程序还会通知插件文件列表已就绪或已变更。0.3.1 新增清单 `"hud"` 声明（`true` 或 `{"label": "...", "action": "..."}`）、右键子菜单（`add_menu()`）、菜单收纳（`in_context_menu` 与 `set_action_in_context_menu()`）、HUD 列表与统一控制（`hud_plugins()`、`set_hud_visible()`、`huds_collapsed()`、`set_huds_collapsed()`）以及插件变更通知（`on_plugins_changed()`）。便携版中插件可以使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块，其他库须由插件自带，编译模块须与程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。插件可在 `plugin.json` 的 `requires` 中列出它依赖的插件，依赖缺失或加载失败时它也不加载。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
+
+声明为 HUD 的插件无需依赖 `hud_manager`，只需在 `plugin.json` 中加入 `"hud": true`（仅调用 `context.hud()` 即可由 `hud_manager` 统一开关并记住状态），或在带有自有开关动作时写成 `"hud": {"label": "显示名", "action": "动作的 name"}`。未安装 `hud_manager` 时插件仍照常独立运行。
 
 使用站址服务的插件在 `plugin.json` 中加入 `"requires": ["observatory_sites"]`，并在 `register(context)` 中查询。
 

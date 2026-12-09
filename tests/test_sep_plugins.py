@@ -317,7 +317,11 @@ class CentroidPluginTests(unittest.TestCase):
         self.open(path)
         for x,y in ((25, 24), (67, 59)):
             self.measure_action.trigger()
-            click(self.canvas, self.at(x, y))
+            point = self.at(x, y)
+            hud = dict(self.canvas.hud_rects()).get("sep_hud")
+            if hud is not None and hud.contains(point):
+                self.host.get("sep_hud").actions[0].trigger()  # W reveals a star under the panel
+            click(self.canvas, point)
         first, second = self.canvas.overlay("sep_centroid")
         original = api.last()
         self.assertTrue(original.ok)
@@ -419,7 +423,7 @@ class MissingSepTests(unittest.TestCase):
         self.assertIn("找不到 SEP", host.get("sep_base").error)
         self.assertEqual(host.get("sep_centroid").status, "failed")
         self.assertIn("依赖插件 sep_base 未能加载", host.get("sep_centroid").error)
-        self.assertCountEqual(host.loaded(), ["observatory_sites", "png_export"])
+        self.assertCountEqual(host.loaded(), ["hud_manager", "observatory_sites", "png_export"])
 
 
 if __name__ == "__main__":

@@ -81,6 +81,21 @@ class DiscoveryTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {plugins_module.ENV_DIRS: str(self.root)}):
             self.assertEqual(plugins_module.default_dirs()[0], self.root)
 
+    def test_hud_manifest_declarations_and_validation(self):
+        write_plugin(self.root / "p", "plain")
+        write_plugin(self.root / "p", "bool_hud", hud=True)
+        write_plugin(self.root / "p", "off_hud", hud=False)
+        write_plugin(self.root / "p", "obj_hud", hud={"label": " 自定义 HUD ", "action": "toggle"})
+        write_plugin(self.root / "p", "bad_hud_type", hud=123)
+        write_plugin(self.root / "p", "bad_hud_label", hud={"label": 42})
+        by_id = {p.id: p for p in discover([self.root / "p"])}
+        self.assertIsNone(by_id["plain"].hud)
+        self.assertIsNone(by_id["off_hud"].hud)
+        self.assertEqual((by_id["bool_hud"].hud.label, by_id["bool_hud"].hud.action), ("", ""))
+        self.assertEqual((by_id["obj_hud"].hud.label, by_id["obj_hud"].hud.action), ("自定义 HUD", "toggle"))
+        self.assertEqual(by_id["bad_hud_type"].status, "invalid")
+        self.assertEqual(by_id["bad_hud_label"].status, "invalid")
+
 
 class HostTests(unittest.TestCase):
     def setUp(self):
@@ -958,6 +973,181 @@ class HudTests(unittest.TestCase):
         self.assertEqual(self.canvas.hud_rects(), [])
         self.change(lambda: self.window.open_paths([self.fits_file("b.fits", np.ones((30, 40)))]))
         self.assertEqual(bad.failures, MAX_FAILURES)  # no more calls once switched off
+
+
+class HudManagementHostTests(unittest.TestCase):
+    """Host hooks for HUD declarations, submenus, context-menu folding and collapse (0.3.1)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
+        self.window = MainWindow(self.settings)
+        self.window.resize(700, 500)
+        self.window.show()
+        self.host = PluginHost(self.window, self.settings)
+        self.window.set_plugin_host(self.host)
+        self.plugins = self.dir / "plugins"
+
+    def tearDown(self):
+        self.window.close()
+        self._tmp.cleanup()
+
+    def open_fits(self):
+        path = self.dir / "img.fits"
+        fits.PrimaryHDU(np.ones((40, 50), np.float32)).writeto(path)
+        self.window.open_paths([path])
+        self.assertTrue(wait_for(self.window.frameChanged), "load timed out")
+
+    def test_submenu_folding_shortcuts_help_and_collapse(self):
+        write_plugin(self.plugins, "alpha_hud", """
+            hits = []
+            def register(context):
+                hud = context.hud()
+                hud.set_title("甲面板")
+                hud.set_rows([("项", "1")])
+                hud.set_visible(True)
+                def toggle():
+                    visible = not hud.is_visible()
+                    hud.set_visible(visible)
+                    act.setChecked(visible)
+                    hits.append(visible)
+                act = context.add_action("甲 HUD", toggle, shortcut="Ctrl+Shift+Y", name="toggle")
+                act.setCheckable(True)
+                act.setChecked(True)
+                context.add_action("甲设置…", lambda: None, name="settings")
+        """, name="甲 HUD 插件", hud={"label": "甲 HUD", "action": "toggle"})
+        write_plugin(self.plugins, "plain_hud", """
+            def register(context):
+                hud = context.hud()
+                hud.set_title("极简面板")
+                hud.set_rows([("值", "ok")])
+                hud.set_visible(False)
+        """, name="极简 HUD", hud=True)
+        write_plugin(self.plugins, "non_hud", """
+            def register(context):
+                context.hud().set_rows([("无声明", "1")])
+                context.hud().set_visible(True)
+        """)
+        write_plugin(self.plugins, "organizer", """
+            events = []
+            def register(context):
+                global ctx, sub, hidden_act
+                ctx = context
+                sub = context.add_menu("收纳菜单", tip="测试子菜单")
+                hidden_act = context.add_action("隐藏快捷项", lambda: events.append("hidden"),
+                                                shortcut="Ctrl+Shift+U", name="hidden", in_context_menu=False)
+                context.on_plugins_changed(lambda: events.append("changed"))
+        """)
+        self.host.load([self.plugins])
+        self.open_fits()
+
+        org = self.host.get("organizer").module_object
+        self.assertIn("changed", org.events)
+        entries = org.ctx.hud_plugins()
+        self.assertEqual([e.plugin_id for e in entries], ["alpha_hud", "plain_hud"])
+        self.assertEqual([e.label for e in entries], ["甲 HUD", "极简面板"])
+        self.assertIsNotNone(entries[0].toggle_action)
+        self.assertIsNone(entries[1].toggle_action)
+
+        # Fold alpha_hud's toggle action out of top-level context menu.
+        org.ctx.set_action_in_context_menu(entries[0].toggle_action, False)
+        top_texts = [a.text() for a in self.window.context_menu(QPoint(10, 10)).actions() if not a.isSeparator()]
+        self.assertIn("收纳菜单", top_texts)
+        self.assertIn("甲设置…", top_texts)
+        self.assertNotIn("甲 HUD", top_texts)
+        self.assertNotIn("隐藏快捷项", top_texts)
+
+        # Submenu is excluded from ShortcutDialog and F1 help, while folded and hidden actions stay listed.
+        from astroview_lite.plugin_dialogs import ShortcutDialog
+        dialog = ShortcutDialog(self.host, self.window)
+        shortcut_texts = [a.text() for a, _ in dialog.rows]
+        dialog.close()
+        self.assertNotIn("收纳菜单", shortcut_texts)
+        self.assertIn("甲 HUD", shortcut_texts)
+        self.assertIn("隐藏快捷项", shortcut_texts)
+
+        help_plugin_rows = dict(self.window._help_sections())["插件"]
+        help_labels = [label for label, _key in help_plugin_rows]
+        self.assertNotIn("收纳菜单", help_labels)
+        self.assertIn("甲 HUD", help_labels)
+        self.assertIn("隐藏快捷项", help_labels)
+
+        # Direct HUD visibility toggle works only for declared HUD plugins.
+        self.assertTrue(org.ctx.set_hud_visible("plain_hud", True))
+        self.assertFalse(org.ctx.set_hud_visible("non_hud", False))
+        self.assertIsNotNone(self.window.canvas.hud("plain_hud"))
+
+        # Collapse hides all canvas HUD panels without altering each plugin's visible state.
+        self.assertTrue(self.window.canvas.hud("alpha_hud") is not None)
+        org.ctx.set_huds_collapsed(True)
+        self.assertTrue(org.ctx.huds_collapsed())
+        self.assertIsNone(self.window.canvas.hud("alpha_hud"))
+        self.assertIsNone(self.window.canvas.hud("plain_hud"))
+        self.assertIsNone(self.window.canvas.hud("non_hud"))
+        self.assertTrue(self.host.hud_state("alpha_hud").visible)
+        org.ctx.set_huds_collapsed(False)
+        self.assertIsNotNone(self.window.canvas.hud("alpha_hud"))
+        self.assertIsNotNone(self.window.canvas.hud("plain_hud"))
+
+    def test_disabling_organizer_restores_folded_actions_and_collapsed_huds(self):
+        write_plugin(self.plugins, "a_hud", """
+            def register(context):
+                hud = context.hud()
+                hud.set_rows([("x", "1")])
+                hud.set_visible(True)
+                act = context.add_action("A HUD", lambda: None, name="hud")
+                act.setCheckable(True)
+        """, hud={"action": "hud"})
+        write_plugin(self.plugins, "bad_org", """
+            def register(context):
+                menu = context.add_menu("坏收纳")
+                entry = context.hud_plugins()[0]
+                context.set_action_in_context_menu(entry.toggle_action, False)
+                context.set_huds_collapsed(True)
+                context.add_action("触发失败", boom, name="boom")
+            def boom():
+                raise RuntimeError("崩溃")
+        """)
+        self.host.load([self.plugins])
+        self.open_fits()
+        self.assertIsNone(self.window.canvas.hud("a_hud"))
+        top_before = [a.text() for a in self.window.context_menu(QPoint(5, 5)).actions()]
+        self.assertNotIn("A HUD", top_before)
+
+        boom_act = next(a for a in self.host.get("bad_org").actions if a.text() == "触发失败")
+        with self.assertLogs(LOGGER, "ERROR"):
+            for _ in range(MAX_FAILURES):
+                boom_act.trigger()
+        self.assertEqual(self.host.get("bad_org").status, "disabled")
+        self.assertFalse(self.host.huds_collapsed())
+        self.assertIsNotNone(self.window.canvas.hud("a_hud"))
+        top_after = [a.text() for a in self.window.context_menu(QPoint(5, 5)).actions()]
+        self.assertIn("A HUD", top_after)
+
+    def test_failed_registration_unloads_submenu_and_restores_controls(self):
+        write_plugin(self.plugins, "a_hud", """
+            def register(context):
+                act = context.add_action("A HUD", lambda: None, name="hud")
+                act.setCheckable(True)
+        """, hud={"action": "hud"})
+        write_plugin(self.plugins, "broken_org", """
+            def register(context):
+                context.add_menu("未完成菜单")
+                entry = context.hud_plugins()[0]
+                context.set_action_in_context_menu(entry.toggle_action, False)
+                context.set_huds_collapsed(True)
+                context.on_plugins_changed(lambda: None)
+                raise RuntimeError("注册失败")
+        """)
+        with self.assertLogs(LOGGER, "ERROR"):
+            self.host.load([self.plugins])
+        self.assertEqual(self.host.get("broken_org").status, "failed")
+        self.assertFalse(self.host.huds_collapsed())
+        self.assertFalse(any(info.id == "broken_org" for info, _cb in self.host._plugins_callbacks))
+        top_texts = [a.text() for a in self.window.context_menu(QPoint(5, 5)).actions()]
+        self.assertNotIn("未完成菜单", top_texts)
+        self.assertIn("A HUD", top_texts)
 
 
 class HudStartupTests(unittest.TestCase):
