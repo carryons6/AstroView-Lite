@@ -182,6 +182,78 @@ class ModelTests(unittest.TestCase):
         self.assertAlmostEqual(mt.search_radius(at(1.0), 8.0), 4.0)
         self.assertEqual(mt.search_radius(at(10.0), 8.0), 8.0)
 
+    def test_straight_path_with_acceleration(self):
+        rng = np.random.default_rng(11)
+        theta, t = 0.6, np.linspace(0, 20, 10)
+        along = 3 * t + 0.02 * t ** 2
+        x = 10 + math.cos(theta) * along + rng.normal(0, 0.05, t.size)
+        y = 5 + math.sin(theta) * along + rng.normal(0, 0.05, t.size)
+        fit = mt.fit_line(t, x, y)
+        self.assertEqual(fit.model, "line_accel")
+        far = 3 * 30 + 0.02 * 900
+        self.assertLess(math.hypot(fit.at(30)[0] - 10 - math.cos(theta) * far,
+                                   fit.at(30)[1] - 5 - math.sin(theta) * far), 0.3)
+        speed = 3 + 0.04 * 10
+        np.testing.assert_allclose(fit.rate(10), (math.cos(theta) * speed, math.sin(theta) * speed), atol=0.02)
+        self.assertAlmostEqual(fit.sigma, 0.05, delta=0.03)
+        self.assertGreater(fit.error(30), fit.error(10))
+        self.assertGreater(fit.error(10), fit.sigma)
+        # Every prediction lies on one straight line, whatever the jitter.
+        points = np.array([fit.at(tt) for tt in (-10, 5, 25, 60)])
+        cross = np.cross(points[1:] - points[0], [math.cos(fit.p[2]), math.sin(fit.p[2])])
+        self.assertLess(np.max(np.abs(cross)), 1e-9)
+        three = mt.fit_line(t[:3], x[:3], y[:3])
+        self.assertIsNotNone(three.sigma)  # six coordinates, five parameters
+        self.assertIsNone(mt.fit_line(t[:2], x[:2], y[:2]))
+        self.assertIsNone(mt.fit_line([1, 1, 2], [0, 1, 2], [0, 1, 2]))  # two distinct times
+        still = mt.fit_line(t, np.full(10, 4.0), np.full(10, 7.0))  # a target that does not move
+        np.testing.assert_allclose(still.at(50), (4.0, 7.0), atol=1e-9)
+
+    def test_auto_takes_acceleration_only_when_it_shows(self):
+        rng = np.random.default_rng(12)
+        t = np.linspace(0, 10, 12)
+        noise = rng.normal(0, 0.3, (2, t.size))
+        steady = mt.fit_model("auto", t, 2 * t + noise[0], -t + noise[1])
+        self.assertEqual(steady.model, "linear")
+        speeding = mt.fit_model("auto", t, 2 * t + 0.5 * t ** 2 + noise[0], -(t + 0.25 * t ** 2) + noise[1])
+        self.assertEqual(speeding.model, "line_accel")
+        self.assertEqual(mt.fit_model("auto", t[:3], t[:3] ** 2, t[:3]).model, "linear")  # too few to tell
+        exact = mt.fit_model("auto", t, 2 * t, -t)
+        self.assertEqual(exact.model, "linear")
+
+    def test_robust_fitting_leaves_out_outliers(self):
+        rng = np.random.default_rng(13)
+        t = np.linspace(0, 9, 10)
+        x, y = 3 * t + rng.normal(0, 0.1, 10), 20 - t + rng.normal(0, 0.1, 10)
+        x[8] += 4.5  # near the end, where it tilts a plain fit most
+        y[8] -= 4.0
+        fit, keep = mt.robust_fit("linear", t, x, y, needed=2)
+        self.assertEqual(list(np.flatnonzero(~keep)), [8])
+        self.assertLess(math.hypot(fit.at(20)[0] - 60, fit.at(20)[1] - 0), 0.3)
+        plain, kept = mt.robust_fit("linear", t, x, y, needed=2, robust=False)
+        self.assertTrue(kept.all())
+        self.assertGreater(math.hypot(plain.at(20)[0] - 60, plain.at(20)[1] - 0), 0.5)
+        self.assertGreater(plain.sigma, 5 * fit.sigma)
+        few, kept = mt.robust_fit("linear", t[:3], x[2:5], y[2:5], needed=2)  # needs two spare positions
+        self.assertTrue(kept.all())
+        _, kept = mt.robust_fit("linear", t, 3 * t, 20 - t, needed=2)  # exact data: nothing clipped
+        self.assertTrue(kept.all())
+        # Through solve(): the outlier is listed, keeps its residual and is out of the fit.
+        sequence = tuple(Path(f"r{i}.fits") for i in range(10))
+        marked = {p: position(p, x[i], y[i]) for i, p in enumerate(sequence)}
+        solution = mt.solve(marked, sequence, lambda p: mt.FrameTime(None), settings())
+        self.assertEqual([p.path for p in solution.outliers], [sequence[8]])
+        self.assertEqual(len(solution.usable), 9)
+        self.assertGreater(solution.residuals[sequence[8]], 5)
+        self.assertTrue(solution.is_outlier(marked[sequence[8]]))
+        self.assertEqual(solution.model_text, "自动 → 直线匀速")
+        off = mt.solve(marked, sequence, lambda p: mt.FrameTime(None), settings(robust=False))
+        self.assertEqual((off.outliers, len(off.usable)), ((), 10))
+        lenient = mt.solve(marked, sequence, lambda p: mt.FrameTime(None), settings(clip=10.0))
+        self.assertEqual(lenient.outliers, ())  # the unclipped fit leans towards it: within 10σ, so kept
+        self.assertEqual(mt.check_settings({"clip": 1.0})["clip"], mt.CLIP_SIGMAS)
+        self.assertEqual(mt.check_settings({"clip": 4.5})["clip"], 4.5)
+
     def test_tangent_plane_round_trip(self):
         for lon0, lat0, lon, lat in ((10, 20, 10.01, 20.02), (359.99, -30, 0.01, -29.99), (180, 89.9, 0, 89.95)):
             xi, eta = mt.to_plane(lon, lat, lon0, lat0)
@@ -413,7 +485,7 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(len(self.shapes(OverlayLine)), 1)
             self.assertEqual(len([s for s in self.shapes(OverlayCircle) if not s.dashed]), 2)  # other marks
         rows = dict(self.tracker.hud_rows())
-        self.assertEqual(rows["模型"], "线性（匀速） · 2 个位置（至少 2 个）")
+        self.assertEqual(rows["模型"], "自动 → 直线匀速 · 2 个位置（至少 2 个）")
         self.assertEqual(rows["时刻"], "DATE-OBS + EXPTIME/2")
         self.assertEqual(rows["本帧"], "预测")
         self.assertEqual(rows["速度"], f"{math.hypot(3.0, 1.2):.3g} px/min")
@@ -448,7 +520,7 @@ class TrackerTests(unittest.TestCase):
         self.mark_near(truth, frames[0])
         self.mark_near(truth, frames[3])
         self.assertFalse(self.tracker.solution.ok)
-        self.assertEqual(dict(self.tracker.hud_rows())["状态"], "已有 2 个可用位置，二次（匀加速）至少需要 3 个")
+        self.assertEqual(dict(self.tracker.hud_rows())["状态"], "已有 2 个可用位置，二次曲线至少需要 3 个")
         self.assertEqual(self.tracker.track_all(), (0, 0))
         self.mark_near(truth, frames[5])
         self.assertEqual(self.tracker.remove([frames[7]]), 0)  # no target there: nothing to remove
@@ -539,6 +611,35 @@ class TrackerTests(unittest.TestCase):
         self.tracker.panel.winpos_check.setChecked(False)
         self.assertFalse(self.tracker.settings["winpos"])
 
+    def test_outliers_are_shown_and_robust_fitting_can_be_switched_off(self):
+        truth = write_sequence(self.dir / "seq", count=6)
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        for path in frames[:5]:
+            self.mark_near(truth, path)
+        self.go(frames[2])
+        x, y = truth[frames[2]]
+        self.tracker.mark(x + 15, y + 0.2)  # a misclick in empty sky: kept as a manual position 15 px off
+        self.assertEqual(self.tracker.positions[frames[2]].kind, "manual")
+        self.assertTrue(self.tracker.solution.is_outlier(self.tracker.positions[frames[2]]))
+        red, = [s for s in self.shapes(OverlayCircle) if s.color.name() == "#ff5252"]
+        self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "手动（离群，未参与拟合）")
+        self.assertIn("离群 1 个", dict(self.tracker.hud_rows())["模型"])
+        prediction = mt.predict(self.tracker.solution, frames[5])
+        self.assertLess(math.hypot(prediction.x - truth[frames[5]][0], prediction.y - truth[frames[5]][1]), 0.3)
+        self.tracker.open_panel()
+        panel = self.tracker.panel
+        model = panel.table.model()
+        self.assertIn("抗差剔除离群 1 个", panel.count_label.text())
+        self.assertIn("当前自动 → 直线匀速", panel.count_label.text())
+        self.assertEqual(model.index(2, 3).data(), "手动·离群")
+        self.assertIn("离群", self.tracker.csv_text().splitlines()[3])
+        panel.robust_check.setChecked(False)
+        self.assertFalse(self.tracker.settings["robust"])
+        self.assertEqual(self.tracker.solution.outliers, ())
+        moved = mt.predict(self.tracker.solution, frames[5])
+        self.assertGreater(math.hypot(moved.x - prediction.x, moved.y - prediction.y), 0.5)
+
     def test_equal_spacing_without_times_and_panel(self):
         truth = write_sequence(self.dir / "plain", count=5, dated=False, exposures=(60,))
         frames = list(truth)
@@ -553,28 +654,29 @@ class TrackerTests(unittest.TestCase):
         self.assertLess(math.hypot(prediction.x - truth[frames[1]][0], prediction.y - truth[frames[1]][1]), 0.2)
         self.tracker.open_panel()
         panel = self.tracker.panel
+        model = panel.table.model()
         self.assertTrue(panel.isVisible())
-        self.assertEqual(panel.table.rowCount(), 5)
-        self.assertEqual(panel.table.item(1, 3).text(), "预测")
-        self.assertEqual(panel.table.item(2, 3).text(), "单击")
-        self.assertEqual(panel.table.item(2, 2).text(), "无")
-        self.assertTrue(panel.table.item(2, 0).font().bold())  # the frame shown
+        self.assertEqual(model.rowCount(), 5)
+        self.assertEqual(model.index(1, 3).data(), "预测")
+        self.assertEqual(model.index(2, 3).data(), "单击")
+        self.assertEqual(model.index(2, 2).data(), "无")
+        self.assertTrue(model.index(2, 0).data(Qt.ItemDataRole.FontRole).bold())  # the frame shown
         self.assertIn("至少需要 2 个", panel.count_label.text())
         # Unticking in the table leaves the fit; the counts show it.
-        panel.table.item(0, panel.FIT_COLUMN).setCheckState(Qt.CheckState.Unchecked)
+        self.assertTrue(model.setData(model.index(0, model.FIT_COLUMN), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole))
         self.assertFalse(self.tracker.positions[frames[0]].use)
         self.assertIn("已选 2 个位置，参与拟合 1 个", panel.count_label.text())
-        panel.table.item(0, panel.FIT_COLUMN).setCheckState(Qt.CheckState.Checked)
+        self.assertTrue(model.setData(model.index(0, model.FIT_COLUMN), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole))
         # Model choice in the panel shows the minimum.
         panel.model_combo.setCurrentIndex(panel.model_combo.findData("cubic"))
         self.assertEqual(self.tracker.settings["model"], "cubic")
-        self.assertIn("三次至少需要 4 个", panel.count_label.text())
+        self.assertIn("三次曲线至少需要 4 个", panel.count_label.text())
         panel.model_combo.setCurrentIndex(0)
         panel.time_combo.setCurrentIndex(panel.time_combo.findData("index"))
         self.assertEqual(self.tracker.solution.notes, ())
-        self.assertEqual(panel.table.item(1, 2).text(), "#2")
+        self.assertEqual(model.index(1, 2).data(), "#2")
         # Double-click jumps; delete removes.
-        panel._double_clicked(3, 1)
+        panel.table.doubleClicked.emit(model.index(3, 1))
         self.assertTrue(wait_for(self.window.frameChanged))
         self.assertEqual(self.window.frame.path, frames[3])
         panel.table.selectRow(2)
@@ -585,6 +687,58 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.tracker.positions, {})
         self.assertIsNone(self.canvas.hud("moving_target"))
         self.assertEqual(self.canvas.overlay("moving_target"), [])
+
+    def test_new_track_then_open_large_sequence(self):
+        old = self.dir / "old"
+        truth = write_sequence(old, count=4)
+        self.open(old)
+        self.tracker.update_settings({"model": "quadratic", "auto": True})
+        for path in list(truth)[:3]:
+            self.mark_near(truth, path)
+        self.tracker.open_panel()
+        panel = self.tracker.panel
+        model = panel.table.model()
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            panel.new_button.click()
+        self.assertFalse(self.tracker.positions)
+        self.assertFalse(self.tracker.solution.ok)
+
+        folder = self.dir / "large"
+        folder.mkdir()
+        frames = [folder / f"frame_{i:03}.fits" for i in range(160)]
+        header = fits.Header({"DATE-OBS": "2026-03-01T20:00:00", "EXPTIME": 2})
+        fits.writeto(frames[0], np.zeros((8, 8), dtype=np.int16), header)
+        image = frames[0].read_bytes()
+        for path in frames[1:]:
+            path.write_bytes(image)
+
+        with mock.patch.object(mt_loaded(), "_read_cards", wraps=mt_loaded()._read_cards) as reads:
+            self.open(folder)
+            QApplication.processEvents()
+            self.assertEqual(model.rowCount(), len(frames))
+            self.assertEqual(model.index(len(frames) - 1, 1).data(), frames[-1].name)
+            self.assertTrue(model.index(0, 0).data(Qt.ItemDataRole.FontRole).bold())
+            self.assertFalse(panel.track_button.isEnabled())
+            self.assertEqual(model.index(0, 3).data(), "")
+            self.assertIsNone(model.index(0, model.FIT_COLUMN).data(Qt.ItemDataRole.CheckStateRole))
+
+            panel.table.selectRow(0)
+            self.window.step(1)
+            self.assertTrue(wait_for(self.window.frameChanged))
+            self.assertEqual(self.window.frame.path, frames[1])
+            self.assertTrue(model.index(1, 0).data(Qt.ItemDataRole.FontRole).bold())
+            self.assertNotIn(frames[-1], [call.args[0] for call in reads.call_args_list])
+
+            panel.table.doubleClicked.emit(model.index(len(frames) - 1, 1))
+            self.assertTrue(wait_for(self.window.frameChanged))
+            QApplication.processEvents()
+            self.assertEqual(self.window.frame.path, frames[-1])
+            self.assertEqual(panel.selected_paths(), [frames[0]])
+            self.assertTrue(model.index(len(frames) - 1, 0).data(Qt.ItemDataRole.FontRole).bold())
+            self.assertIn("20:00:01", model.index(len(frames) - 1, 2).data())
+            self.assertNotIn(frames[len(frames) // 2], [call.args[0] for call in reads.call_args_list])
+            self.assertLess(reads.call_count, len(frames) // 2)
+        self.assertEqual(len(self.tracker.csv_text().splitlines()), len(frames) + 1)
 
     def test_named_keyword_and_csv(self):
         truth = write_sequence(self.dir / "seq", count=4)

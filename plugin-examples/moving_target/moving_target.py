@@ -29,12 +29,12 @@ from typing import Callable
 import warnings
 
 import numpy as np
-from PySide6.QtCore import QItemSelectionModel, Qt
+from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, Qt
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QTableView,
+    QVBoxLayout, QWidget,
 )
 
 LOG = logging.getLogger("astroview_lite.moving_target")
@@ -51,10 +51,27 @@ GATE_SIGMAS = 4.0  # search radius in units of the expected scatter of a new pos
 TRACK_SAMPLES = 96
 OTHER_MARKS = 20  # at most this many rings for the positions on other frames
 
-# (key, label, polynomial degree); a model needs degree + 1 positions.
-MODELS = (("linear", "线性（匀速）", 1), ("quadratic", "二次（匀加速）", 2), ("cubic", "三次", 3))
-DEGREE = {key: degree for key, _, degree in MODELS}
-MODEL_LABEL = {key: label for key, label, _ in MODELS}
+# (key, label, positions needed, tip). Targets mostly move along a straight line: the straight models
+# cannot be bent by jitter across the track; the curves extrapolate badly from short arcs.
+MODELS = (
+    ("auto", "自动（直线匀速或变速）", 2, "默认按直线匀速；位置不少于 4 个且 BIC 明显支持加速度时改用直线变速"),
+    ("linear", "直线匀速", 2, "x、y 都随时间线性变化"),
+    ("line_accel", "直线变速", 3, "轨迹是一条直线，沿直线匀加速；天球坐标下为大圆"),
+    ("quadratic", "二次曲线", 3, "轨迹可以弯曲；短弧段外推误差很大，只适合长弧段"),
+    ("cubic", "三次曲线", 4, "轨迹可以弯曲；短弧段外推误差很大，只适合长弧段"),
+)
+NEEDED = {key: needed for key, _, needed, _ in MODELS}
+MODEL_LABEL = {key: label for key, label, _, _ in MODELS}
+POLY_DEGREE = {"linear": 1, "quadratic": 2, "cubic": 3}
+POLY_MODEL = {degree: key for key, degree in POLY_DEGREE.items()}
+AUTO_ACCEL_MIN = 4  # positions before "auto" considers acceleration
+BIC_MARGIN = 10.0  # how much lower the acceleration model's BIC must be ("very strong"; real jitter is not white)
+BIC_FLOOR = 1e-8  # per-coordinate variance below which fits count as perfect (px² or ″²)
+CLIP_SIGMAS = 3.5  # default: robust fitting leaves out positions further than this from the track
+CLIP_RANGE = (2.5, 10.0)
+CLIP_FLOOR = 1e-3  # smallest scale for clipping, so exact data is not clipped
+RAYLEIGH_MEDIAN = 1.1774  # median distance / per-axis σ for 2-D Gaussian scatter
+ROBUST_ROUNDS = 6
 COORDS = (("pixel", "像素（各帧已对齐）"), ("sky", "天球（按各帧 WCS）"))
 TIME_MODES = (("auto", "自动（头信息）"), ("key", "指定关键字"), ("index", "等间隔（按帧序号）"))
 MEANINGS = (("start", "曝光开始"), ("mid", "曝光中点"), ("end", "曝光结束"))
@@ -62,13 +79,13 @@ UNITS = (("auto", "自动"), ("iso", "ISO 日期"), ("mjd", "MJD"), ("jd", "JD")
 KIND_TEXT = {"click": "单击", "manual": "手动", "auto": "自动"}
 
 DEFAULTS = {
-    "model": "linear", "coords": "pixel", "time_mode": "auto", "time_key": "DATE-OBS",
+    "model": "auto", "robust": True, "clip": CLIP_SIGMAS, "coords": "pixel", "time_mode": "auto", "time_key": "DATE-OBS",
     "time_meaning": "start", "time_unit": "auto", "exposure_key": "EXPTIME",
     "auto": False, "winpos": True, "radius": 8.0, "hud": True,
 }
 _CHOICES = {"model": MODELS, "coords": COORDS, "time_mode": TIME_MODES, "time_meaning": MEANINGS, "time_unit": UNITS}
 
-COLORS = {"click": "#33dd55", "auto": "#4fc3f7", "manual": "#ffd54f", "excluded": "#8c8c8c"}
+COLORS = {"click": "#33dd55", "auto": "#4fc3f7", "manual": "#ffd54f", "excluded": "#8c8c8c", "outlier": "#ff5252"}
 PREDICTION_COLOR = "#ffaa28"
 TRACK_COLOR = "#a0ffaa28"
 OTHER_COLOR = "#b4ffffff"
@@ -91,7 +108,8 @@ def check_settings(values) -> dict:
         elif isinstance(default, bool):
             ok = isinstance(value, bool)
         elif isinstance(default, float):
-            ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value <= MAX_RADIUS
+            low, high = CLIP_RANGE if key == "clip" else (1, MAX_RADIUS)
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool) and low <= value <= high
             value = float(value) if ok else value
         else:
             ok = isinstance(value, str) and len(value) <= 70
@@ -340,7 +358,8 @@ def format_clock(t: float, absolute: bool, *, full: bool = False) -> str:
 
 @dataclass(frozen=True)
 class Fit:
-    """x(t), y(t) as polynomials of degree ``degree`` in normalised time, fitted by least squares."""
+    """x(t), y(t) as polynomials of degree ``degree`` in normalised time, fitted by least squares
+    ("linear", "quadratic" and "cubic")."""
 
     degree: int
     t0: float
@@ -349,6 +368,10 @@ class Fit:
     cv: np.ndarray
     inverse: np.ndarray  # (AᵀA)⁻¹ of the design matrix
     sigma: float | None  # residual rms per axis; None while the points only just determine the model
+
+    @property
+    def model(self) -> str:
+        return POLY_MODEL[self.degree]
 
     def _row(self, t: float) -> np.ndarray:
         return ((t - self.t0) / self.scale) ** np.arange(self.degree + 1)
@@ -397,6 +420,148 @@ def fit_track(times, us, vs, degree: int) -> Fit | None:
         squares = (us - design @ cu) ** 2 + (vs - design @ cv) ** 2
         sigma = math.sqrt(float(squares.sum()) / (2 * free))
     return Fit(degree, t0, scale, cu, cv, inverse, sigma)
+
+
+@dataclass(frozen=True)
+class LineFit:
+    """A straight path travelled with constant acceleration ("line_accel").
+
+    (x, y) = (x0, y0) + (cos θ, sin θ)·(v·τ + a·τ²) with τ the normalised time:
+    five parameters instead of the six of a quadratic curve, so jitter across
+    the track cannot bend it. On the sky the fit is in the tangent plane, where
+    a straight line is a great circle.
+    """
+
+    t0: float
+    scale: float
+    p: np.ndarray  # x0, y0, θ, v, a
+    covariance: np.ndarray | None  # of p; None without spare positions
+    sigma: float | None
+    model = "line_accel"
+
+    def _tau(self, t: float) -> float:
+        return (t - self.t0) / self.scale
+
+    def at(self, t: float) -> tuple[float, float]:
+        x0, y0, theta, v, a = self.p
+        tau = self._tau(t)
+        s = v * tau + a * tau * tau
+        return float(x0 + math.cos(theta) * s), float(y0 + math.sin(theta) * s)
+
+    def error(self, t: float) -> float | None:
+        """1σ scatter (per axis) of a position measured at ``t`` about the prediction (see :meth:`Fit.error`)."""
+        if self.sigma is None:
+            return None
+        gradient = _line_jacobian(self.p, np.array([self._tau(t)]))
+        variance = gradient @ self.covariance @ gradient.T
+        return math.sqrt(self.sigma ** 2 + max(float(np.trace(variance)) / 2, 0.0))
+
+    def rate(self, t: float) -> tuple[float, float]:
+        _, _, theta, v, a = self.p
+        speed = (v + 2 * a * self._tau(t)) / self.scale
+        return math.cos(theta) * speed, math.sin(theta) * speed
+
+
+def _line_jacobian(p, tau: np.ndarray) -> np.ndarray:
+    """Derivatives of the model positions (x of every point, then y) with respect to p."""
+    _, _, theta, v, a = p
+    c, s_ = math.cos(theta), math.sin(theta)
+    along = v * tau + a * tau * tau
+    ones, zeros = np.ones_like(tau), np.zeros_like(tau)
+    dx = np.column_stack([ones, zeros, -s_ * along, c * tau, c * tau * tau])
+    dy = np.column_stack([zeros, ones, c * along, s_ * tau, s_ * tau * tau])
+    return np.vstack([dx, dy])
+
+
+def fit_line(times, us, vs) -> LineFit | None:
+    """Straight-path, constant-acceleration fit; None with fewer than three distinct times."""
+    t = np.asarray(times, dtype=float)
+    data = np.concatenate([np.asarray(us, dtype=float), np.asarray(vs, dtype=float)])
+    n = len(t)
+    if n < 3 or len(np.unique(t)) < 3:
+        return None
+    t0 = float(t.mean())
+    half = float(np.ptp(t)) / 2
+    scale = half if half > 0 else 1.0
+    tau = (t - t0) / scale
+    # Start from the orthogonal-regression line and the along-track polynomial on it.
+    points = np.column_stack([data[:n], data[n:]])
+    centre = points.mean(axis=0)
+    offsets = points - centre
+    direction = np.linalg.svd(offsets, full_matrices=False)[2][0] if np.any(offsets) else np.array([1.0, 0.0])
+    along = np.linalg.lstsq(np.vander(tau, 3, increasing=True), offsets @ direction, rcond=None)[0]
+    start = centre + direction * along[0]
+    p = np.array([start[0], start[1], math.atan2(direction[1], direction[0]), along[1], along[2]])
+
+    def model(q):
+        along_track = q[3] * tau + q[4] * tau * tau
+        return np.concatenate([q[0] + math.cos(q[2]) * along_track, q[1] + math.sin(q[2]) * along_track])
+
+    for _ in range(50):  # Gauss–Newton; the problem is nearly linear, so a few steps suffice
+        step = np.linalg.lstsq(_line_jacobian(p, tau), data - model(p), rcond=None)[0]
+        p = p + step
+        if np.max(np.abs(step)) < 1e-12 * (1.0 + np.max(np.abs(p))):
+            break
+    residual = data - model(p)
+    free = 2 * n - 5
+    sigma = covariance = None
+    if free > 0:
+        sigma = math.sqrt(float(residual @ residual) / free)
+        jacobian = _line_jacobian(p, tau)
+        covariance = sigma ** 2 * np.linalg.pinv(jacobian.T @ jacobian)
+    return LineFit(t0, scale, p, covariance, sigma)
+
+
+def _rss(fit, times, us, vs) -> float:
+    """Sum of squared distances of the positions from the fit."""
+    model = np.array([fit.at(t) for t in times])
+    return float(np.sum((np.asarray(us) - model[:, 0]) ** 2 + (np.asarray(vs) - model[:, 1]) ** 2))
+
+
+def fit_model(model: str, times, us, vs):
+    """The fit for ``model``; "auto" takes the straight-line acceleration only when BIC clearly prefers it."""
+    if model in POLY_DEGREE:
+        return fit_track(times, us, vs, POLY_DEGREE[model])
+    if model == "line_accel":
+        return fit_line(times, us, vs)
+    linear = fit_track(times, us, vs, 1)
+    if linear is None or len(times) < AUTO_ACCEL_MIN:
+        return linear
+    accel = fit_line(times, us, vs)
+    if accel is None:
+        return linear
+    count = 2 * len(times)
+
+    def bic(fit, parameters):
+        return count * math.log(max(_rss(fit, times, us, vs) / count, BIC_FLOOR)) + parameters * math.log(count)
+    return accel if bic(accel, 5) < bic(linear, 4) - BIC_MARGIN else linear
+
+
+def robust_fit(model: str, times, us, vs, needed: int, robust: bool = True, clip: float = CLIP_SIGMAS):
+    """Fit ``model``; with ``robust``, repeatedly leave out positions further than ``clip`` σ from the fit.
+
+    The scale is the median distance of all positions from the current fit. Clipping needs two positions more than the model's minimum and
+    always keeps one more than it. Returns (fit, keep) with keep a mask.
+    """
+    times, us, vs = (np.asarray(a, dtype=float) for a in (times, us, vs))
+    keep = np.ones(len(times), dtype=bool)
+    fit = fit_model(model, times, us, vs)
+    if fit is None or not robust or len(times) < needed + 2:
+        return fit, keep
+    for _ in range(ROBUST_ROUNDS):
+        model_points = np.array([fit.at(t) for t in times])
+        distance = np.hypot(us - model_points[:, 0], vs - model_points[:, 1])
+        # The median over all positions: robust against the outliers, and it does not shrink as
+        # positions are left out, which would clip ever more of an honest but jittery track.
+        scale = max(float(np.median(distance)) / RAYLEIGH_MEDIAN, CLIP_FLOOR)
+        new = distance <= clip * scale
+        if new.sum() < needed + 1 or np.array_equal(new, keep):
+            break
+        refit = fit_model(model, times[new], us[new], vs[new])
+        if refit is None:
+            break
+        fit, keep = refit, new
+    return fit, keep
 
 
 ARCSEC = 180 / math.pi * 3600
@@ -503,7 +668,8 @@ class Solution:
     time_of: Callable[[Path], float | None]
     chosen: int  # positions ticked for the fit
     usable: list[Position]  # positions in the fit, in time order
-    fit: Fit | None = None
+    fit: Fit | LineFit | None = None
+    outliers: tuple[Position, ...] = ()  # left out by robust fitting
     reference: tuple[float, float] | None = None  # tangent point of the sky model
     reason: str = ""  # why there is no fit
     notes: tuple[str, ...] = ()
@@ -516,6 +682,16 @@ class Solution:
     @property
     def unit(self) -> str:
         return "″" if self.coords == "sky" else "px"
+
+    @property
+    def model_text(self) -> str:
+        """The model's name; for "auto", the one it chose."""
+        if self.model == "auto" and self.fit is not None:
+            return f"自动 → {MODEL_LABEL[self.fit.model]}"
+        return MODEL_LABEL[self.model]
+
+    def is_outlier(self, position: Position) -> bool:
+        return any(p is position for p in self.outliers)
 
     def coordinates(self, position: Position) -> tuple[float, float] | None:
         if self.coords == "pixel":
@@ -535,7 +711,7 @@ class Solution:
 def solve(positions: dict, sequence, frame_times: Callable[[Path], FrameTime], settings) -> Solution:
     """Fit the ticked positions with the chosen model, time basis and coordinates."""
     model, coords = settings["model"], settings["coords"]
-    needed = DEGREE[model] + 1
+    needed = NEEDED[model]
     chosen = [p for p in positions.values() if p.use]
     notes = []
     index = {path: float(i) for i, path in enumerate(sequence)}
@@ -573,11 +749,13 @@ def solve(positions: dict, sequence, frame_times: Callable[[Path], FrameTime], s
         middle = usable[len(usable) // 2]
         solution.reference = (middle.lon, middle.lat)
     points = [solution.coordinates(p) for p in usable]
-    solution.fit = fit_track([time_of(p.path) for p in usable], [u for u, _ in points], [v for _, v in points],
-                             DEGREE[model])
+    solution.fit, keep = robust_fit(model, [time_of(p.path) for p in usable], [u for u, _ in points],
+                                    [v for _, v in points], needed, settings["robust"], settings["clip"])
     if solution.fit is None:
         solution.reason = "参与拟合的位置时刻重复，无法拟合"
         return solution
+    solution.usable = [p for p, kept in zip(usable, keep) if kept]
+    solution.outliers = tuple(p for p, kept in zip(usable, keep) if not kept)
     residuals = {}
     for position in positions.values():
         t, here = time_of(position.path), solution.coordinates(position)
@@ -1078,7 +1256,7 @@ class MovingTargetTracker:
             overlay.add_cross(prediction.x, prediction.y, 7.0, PREDICTION_COLOR, 1.5)
         position = self.positions.get(frame.path)
         if position is not None:
-            color = COLORS[position.kind] if position.use else COLORS["excluded"]
+            color = COLORS[self.status_key(position)]
             overlay.add_circle(position.x, position.y, position.radius, color, 2.0)
 
     def time_text(self, path: Path | None = None) -> str:
@@ -1094,7 +1272,8 @@ class MovingTargetTracker:
     def hud_rows(self) -> list[tuple[str, str]]:
         solution = self.solution
         frame = self.context.frame()
-        rows = [("模型", f"{MODEL_LABEL[solution.model]} · {len(solution.usable)} 个位置（至少 {solution.needed} 个）"),
+        outliers = f"，离群 {len(solution.outliers)} 个" if solution.outliers else ""
+        rows = [("模型", f"{solution.model_text} · {len(solution.usable)} 个位置（至少 {solution.needed} 个）{outliers}"),
                 ("时刻", self.time_text(frame.path if frame is not None else None))]
         if not solution.ok:
             rows.append(("状态", solution.reason))
@@ -1106,7 +1285,7 @@ class MovingTargetTracker:
         position = self.positions.get(frame.path)
         prediction = predict(solution, frame.path, frame.wcs)
         if position is not None:
-            status = KIND_TEXT[position.kind] + ("（不参与拟合）" if not position.use else "")
+            status = self.status_text(position)
         elif prediction is not None:
             status = "预测"
         else:
@@ -1130,6 +1309,24 @@ class MovingTargetTracker:
             rows.append(("速度", rate_text(solution, prediction.t)))
         return rows
 
+    def status_key(self, position: Position) -> str:
+        """"excluded" (unticked by the user), "outlier" (left out by robust fitting) or the kind of mark."""
+        if not position.use:
+            return "excluded"
+        return "outlier" if self.solution is not None and self.solution.is_outlier(position) else position.kind
+
+    def status_text(self, position: Position) -> str:
+        key = self.status_key(position)
+        if key == "excluded":
+            return KIND_TEXT[position.kind] + "（不参与拟合）"
+        if key == "outlier":
+            return KIND_TEXT[position.kind] + "（离群，未参与拟合）"
+        return KIND_TEXT[position.kind]
+
+    def _in_fit_text(self, position: Position) -> str:
+        key = self.status_key(position)
+        return {"excluded": "否", "outlier": "离群"}.get(key, "是")
+
     def _update_hud(self) -> None:
         self.hud.set_visible(self.settings["hud"] and bool(self.positions))
         if self.positions:
@@ -1148,20 +1345,24 @@ class MovingTargetTracker:
         self.panel.activateWindow()
 
     # ---------------------------------------------------------------- table
-    def rows(self) -> list[Row]:
-        solution = self.solution
+    def table_paths(self) -> tuple[tuple[Path, ...], int]:
         sequence = self.context.files().paths
         listed = set(sequence)
-        paths = list(sequence) + [p for p in self.positions if p not in listed]
-        rows = []
-        for i, path in enumerate(paths):
-            time = self.frame_time(path) if self.settings["time_mode"] != "index" else None
-            position = self.positions.get(path)
-            wcs = self.wcs_of(path) if solution.ok and solution.coords == "sky" else None
-            prediction = predict(solution, path, wcs)
-            residual = solution.residuals.get(path) if solution.residuals and position is not None else None
-            rows.append(Row(i + 1 if path in listed else None, path, time, position, prediction, residual))
-        return rows
+        extra = tuple(path for path in self.positions if path not in listed)
+        return sequence + extra, len(sequence)
+
+    def table_row(self, path: Path, number: int | None) -> Row:
+        solution = self.solution
+        time = self.frame_time(path) if self.settings["time_mode"] != "index" else None
+        position = self.positions.get(path)
+        wcs = self.wcs_of(path) if solution.ok and solution.coords == "sky" else None
+        prediction = predict(solution, path, wcs)
+        residual = solution.residuals.get(path) if solution.residuals and position is not None else None
+        return Row(number, path, time, position, prediction, residual)
+
+    def rows(self) -> list[Row]:
+        paths, listed = self.table_paths()
+        return [self.table_row(path, i + 1 if i < listed else None) for i, path in enumerate(paths)]
 
     def csv_text(self) -> str:
         solution = self.solution
@@ -1170,14 +1371,14 @@ class MovingTargetTracker:
         lines = [",".join(header)]
         for row in self.rows():
             position, prediction, time = row.position, row.prediction, row.time
-            status = KIND_TEXT[position.kind] if position else ("预测" if prediction else "")
+            status = self.status_text(position) if position else ("预测" if prediction else "")
             has_time = time is not None and time.t is not None
             mjd = _fixed(time.t / DAY, 9) if has_time and time.absolute else ""
             lon = lat = None
             if position is not None and position.lon is not None:
                 lon, lat = position.lon, position.lat
             fields = [
-                row.number, str(row.path), status, ("是" if position.use else "否") if position else "",
+                row.number, str(row.path), status, self._in_fit_text(position) if position else "",
                 format_clock(time.t, time.absolute, full=True) if has_time else "",
                 mjd, (time.source if has_time else time.note) if time is not None else "等间隔",
                 _fixed(position.x + 1, 3) if position else "", _fixed(position.y + 1, 3) if position else "",
@@ -1210,17 +1411,130 @@ class MovingTargetTracker:
 
 # ------------------------------------------------------------------- panel
 
-class TrackPanel(QDialog):
-    """Non-modal panel: model, coordinates, exposure times, automatic refinement and the per-frame table."""
+class TrackTableModel(QAbstractTableModel):
+    """Expose the whole sequence, reading FITS headers and predicting positions only for requested rows."""
 
     COLUMNS = ("序号", "文件", "时刻", "状态", "X", "Y", "残差", "拟合")
     FIT_COLUMN = 7
+
+    def __init__(self, tracker: MovingTargetTracker, table: QTableView):
+        super().__init__(table)
+        self.tracker = tracker
+        self.paths: tuple[Path, ...] = ()
+        self.listed = 0
+        self.current: Path | None = None
+        self._cells = {}
+        self._bold = QFont(table.font())
+        self._bold.setBold(True)
+
+    def refresh(self, paths: tuple[Path, ...], listed: int, current: Path | None) -> None:
+        reset = paths != self.paths
+        if reset:
+            self.beginResetModel()
+        self.paths, self.listed, self.current = paths, listed, current
+        self._cells.clear()
+        if reset:
+            self.endResetModel()
+        elif paths:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(paths) - 1, len(self.COLUMNS) - 1))
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.paths)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.COLUMNS)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if (role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal
+                and 0 <= section < len(self.COLUMNS)):
+            return self.COLUMNS[section]
+        return super().headerData(section, orientation, role)
+
+    def _row_cells(self, i):
+        if i in self._cells:
+            return self._cells[i]
+        row = self.tracker.table_row(self.paths[i], i + 1 if i < self.listed else None)
+        position, prediction, time = row.position, row.prediction, row.time
+        if time is None:
+            time_text, tip = (f"#{row.number}" if row.number else "—"), "等间隔：按文件列表中的序号"
+        elif time.t is None:
+            time_text, tip = "无", time.note
+        else:
+            time_text = format_clock(time.t, time.absolute)
+            mjd = f" · MJD {time.t / DAY:.6f}" if time.absolute else ""
+            tip = f"{format_clock(time.t, time.absolute, full=True)}{mjd}\n来源：{time.source}"
+            if time.note:
+                tip += f"\n{time.note}"
+        if position is not None:
+            key = self.tracker.status_key(position)
+            color = QColor(COLORS[key]) if key in ("excluded", "outlier") else None
+            status = self.tracker.status_text(position).replace("（不参与拟合）", "").replace("（离群，未参与拟合）", "·离群")
+            x, y = f"{position.x + 1:.2f}", f"{position.y + 1:.2f}"
+        elif prediction is not None:
+            color = QColor(PREDICTION_COLOR)
+            status, x, y = "预测", f"{prediction.x + 1:.2f}", f"{prediction.y + 1:.2f}"
+        else:
+            status, x, y, color = "", "", "", None
+        residual = f"{row.residual:.2f} {self.tracker.solution.unit}" if row.residual is not None else ""
+        cells = (time_text, status, x, y, residual)
+        self._cells[i] = cells, tip, color
+        return self._cells[i]
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        i, column = index.row(), index.column()
+        path = self.paths[i]
+        if role == Qt.ItemDataRole.DisplayRole:
+            if column == 0:
+                return str(i + 1) if i < self.listed else "—"
+            if column == 1:
+                return path.name
+            if column != self.FIT_COLUMN:
+                return self._row_cells(i)[0][column - 2]
+        elif role == Qt.ItemDataRole.ToolTipRole:
+            if column == 1:
+                return str(path)
+            if column == 2:
+                return self._row_cells(i)[1]
+        elif role == Qt.ItemDataRole.UserRole and column == 1:
+            return str(path)
+        elif role == Qt.ItemDataRole.FontRole and path == self.current:
+            return self._bold
+        elif role == Qt.ItemDataRole.TextAlignmentRole and column in (0, 4, 5, 6):
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        elif role == Qt.ItemDataRole.ForegroundRole:
+            if column in (3, 4, 5) or (column == 6 and path in self.tracker.positions):
+                return self._row_cells(i)[2]
+        elif role == Qt.ItemDataRole.CheckStateRole and column == self.FIT_COLUMN:
+            position = self.tracker.positions.get(path)
+            if position is not None:
+                return Qt.CheckState.Checked if position.use else Qt.CheckState.Unchecked
+        return None
+
+    def flags(self, index):
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        if index.column() == self.FIT_COLUMN and self.paths[index.row()] in self.tracker.positions:
+            flags |= Qt.ItemFlag.ItemIsUserCheckable
+        return flags
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if (role != Qt.ItemDataRole.CheckStateRole or not index.isValid() or index.column() != self.FIT_COLUMN
+                or self.paths[index.row()] not in self.tracker.positions):
+            return False
+        self.tracker.set_use(self.paths[index.row()], Qt.CheckState(value) == Qt.CheckState.Checked)
+        return True
+
+
+class TrackPanel(QDialog):
+    """Non-modal panel: model, coordinates, exposure times, automatic refinement and the per-frame table."""
 
     def __init__(self, tracker: MovingTargetTracker, parent: QWidget | None = None):
         super().__init__(parent)
         self.tracker = tracker
         self._syncing = False
-        self._shown_path = None
         self.setWindowTitle(TITLE)
         self.setModal(False)
         self.resize(640, 600)
@@ -1229,12 +1543,27 @@ class TrackPanel(QDialog):
         model_box = QGroupBox("轨迹模型", self)
         form = QFormLayout(model_box)
         self.model_combo = QComboBox(self)
-        for key, label, degree in MODELS:
-            self.model_combo.addItem(f"{label} · 至少 {degree + 1} 个位置", key)
+        for index, (key, label, needed, tip) in enumerate(MODELS):
+            self.model_combo.addItem(f"{label} · 至少 {needed} 个位置", key)
+            self.model_combo.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
+        self.robust_check = QCheckBox("抗差拟合", self)
+        self.robust_check.setToolTip("位置数比模型最少数量多 2 个起，反复剔除离轨迹超过阈值的位置"
+                                     "（σ 由离轨迹距离的中位数估计），被剔除的标为“离群”、画红圈，不参与拟合；取消勾选即恢复")
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(self.robust_check)
+        self.clip_spin = QDoubleSpinBox(self)
+        self.clip_spin.setRange(*CLIP_RANGE)
+        self.clip_spin.setSingleStep(0.5)
+        self.clip_spin.setDecimals(1)
+        self.clip_spin.setSuffix(" σ")
+        self.clip_spin.setToolTip("离轨迹超过该倍数 σ 的位置判为离群。实测抖动尾部较重时，"
+                                  "3.5σ 偶尔会把正常位置标为离群（不影响预测），可调高到 4.5–5σ")
+        model_row.addWidget(self.clip_spin)
         self.coords_combo = self._combo(COORDS)
         self.count_label = QLabel(self)
         self.count_label.setWordWrap(True)
-        form.addRow("模型", self.model_combo)
+        form.addRow("模型", model_row)
         form.addRow("坐标", self.coords_combo)
         form.addRow("位置", self.count_label)
         root.addWidget(model_box)
@@ -1286,13 +1615,15 @@ class TrackPanel(QDialog):
         options.addWidget(self.hud_check)
         root.addLayout(options)
 
-        self.table = QTableWidget(0, len(self.COLUMNS), self)
-        self.table.setHorizontalHeaderLabels(self.COLUMNS)
+        self.table = QTableView(self)
+        self.table_model = TrackTableModel(tracker, self.table)
+        self.table.setModel(self.table_model)
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setToolTip("双击跳到该帧；取消“拟合”保留位置但不参与拟合")
         header = self.table.horizontalHeader()
+        header.setResizeContentsPrecision(16)  # bound width sampling even before the view is shown
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         for column in (0, 2, 3, 4, 5, 6, 7):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -1316,11 +1647,12 @@ class TrackPanel(QDialog):
         for edit in (self.key_edit, self.exposure_edit):
             edit.editingFinished.connect(self._controls_changed)
         self.auto_check.toggled.connect(self._controls_changed)
+        self.robust_check.toggled.connect(self._controls_changed)
+        self.clip_spin.valueChanged.connect(self._controls_changed)
         self.winpos_check.toggled.connect(self._controls_changed)
         self.hud_check.toggled.connect(self._controls_changed)
         self.radius_spin.valueChanged.connect(self._controls_changed)
-        self.table.itemChanged.connect(self._item_changed)
-        self.table.cellDoubleClicked.connect(self._double_clicked)
+        self.table.doubleClicked.connect(self._double_clicked)
         self.delete_button.clicked.connect(self.delete_selected)
         self.track_button.clicked.connect(tracker.track_all)
         self.export_button.clicked.connect(tracker.export_csv)
@@ -1339,7 +1671,9 @@ class TrackPanel(QDialog):
         if self._syncing:
             return
         self.tracker.update_settings({
-            "model": self.model_combo.currentData(), "coords": self.coords_combo.currentData(),
+            "model": self.model_combo.currentData(), "robust": self.robust_check.isChecked(),
+            "clip": self.clip_spin.value(),
+            "coords": self.coords_combo.currentData(),
             "time_mode": self.time_combo.currentData(), "time_key": self.key_edit.text() or DEFAULTS["time_key"],
             "time_meaning": self.meaning_combo.currentData(), "time_unit": self.unit_combo.currentData(),
             "exposure_key": self.exposure_edit.text(), "auto": self.auto_check.isChecked(),
@@ -1357,6 +1691,9 @@ class TrackPanel(QDialog):
             if not edit.hasFocus():  # keep what the user is typing
                 edit.setText(s[key])
         self.auto_check.setChecked(s["auto"])
+        self.robust_check.setChecked(s["robust"])
+        self.clip_spin.setValue(s["clip"])
+        self.clip_spin.setEnabled(s["robust"])
         self.winpos_check.setChecked(s["winpos"])
         self.radius_spin.setValue(s["radius"])
         self.hud_check.setChecked(s["hud"])
@@ -1373,7 +1710,11 @@ class TrackPanel(QDialog):
             self._sync_controls()
             total, used = len(tracker.positions), len(solution.usable)
             text = f"已选 {total} 个位置" + (f"，参与拟合 {used} 个" if used != total else "")
+            if solution.outliers:
+                text += f"（抗差剔除离群 {len(solution.outliers)} 个）"
             text += f" · {MODEL_LABEL[solution.model]}至少需要 {solution.needed} 个"
+            if solution.ok and solution.model == "auto":
+                text += f" · 当前{solution.model_text}"
             if used >= solution.needed and not solution.ok:
                 text += f" · {solution.reason}"
             self.count_label.setText(text)
@@ -1385,94 +1726,38 @@ class TrackPanel(QDialog):
             self.note_label.setVisible(bool(notes))
             self.note_label.setStyleSheet("color: #e0a040;" if solution.notes else "color: #888888;")
             self.track_button.setEnabled(solution.ok)
-            self._fill(tracker.rows())
+            self._refresh_table()
         finally:
             self._syncing = False
 
-    def _fill(self, rows: list[Row]) -> None:
+    def _refresh_table(self) -> None:
+        model = self.table_model
         frame = self.tracker.context.frame()
         current = frame.path if frame is not None else None
-        selected = set(self.selected_paths())
+        previous = model.current
+        paths, listed = self.tracker.table_paths()
+        changed = model.paths != paths
+        selected = set(self.selected_paths()) if changed else set()
         scroll = self.table.verticalScrollBar().value()
-        self.table.clearSelection()
-        self.table.setRowCount(len(rows))
-        unit = self.tracker.solution.unit
-        current_row = None
-        bold = QFont(self.table.font())
-        bold.setBold(True)
-        for r, row in enumerate(rows):
-            position, prediction, time = row.position, row.prediction, row.time
-            if time is None:
-                time_text, tip = (f"#{row.number}" if row.number else "—"), "等间隔：按文件列表中的序号"
-            elif time.t is None:
-                time_text, tip = "无", time.note
-            else:
-                time_text = format_clock(time.t, time.absolute)
-                mjd = f" · MJD {time.t / DAY:.6f}" if time.absolute else ""
-                tip = f"{format_clock(time.t, time.absolute, full=True)}{mjd}\n来源：{time.source}"
-                if time.note:
-                    tip += f"\n{time.note}"
-            if position is not None:
-                status = KIND_TEXT[position.kind]
-                x, y = f"{position.x + 1:.2f}", f"{position.y + 1:.2f}"
-            elif prediction is not None:
-                status, x, y = "预测", f"{prediction.x + 1:.2f}", f"{prediction.y + 1:.2f}"
-            else:
-                status, x, y = "", "", ""
-            residual = f"{row.residual:.2f} {unit}" if row.residual is not None else ""
-            cells = (str(row.number) if row.number else "—", row.path.name, time_text, status, x, y, residual, "")
-            for c, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
-                if c in (0, 4, 5, 6):
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                if c == 2:
-                    item.setToolTip(tip)
-                if c == 1:
-                    item.setToolTip(str(row.path))
-                    item.setData(Qt.ItemDataRole.UserRole, str(row.path))
-                if position is None and prediction is not None and c in (3, 4, 5):
-                    item.setForeground(QColor(PREDICTION_COLOR))
-                if position is not None and not position.use and c in (3, 4, 5, 6):
-                    item.setForeground(QColor(COLORS["excluded"]))
-                if c == self.FIT_COLUMN and position is not None:
-                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    item.setCheckState(Qt.CheckState.Checked if position.use else Qt.CheckState.Unchecked)
-                if row.path == current:
-                    item.setFont(bold)
-                self.table.setItem(r, c, item)
-            if row.path == current:
-                current_row = r
-            if row.path in selected:
-                self.table.selectionModel().select(
-                    self.table.model().index(r, 0),
-                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-        self.table.verticalScrollBar().setValue(scroll)
-        if current != self._shown_path and current_row is not None:
-            self.table.scrollToItem(self.table.item(current_row, 0), QAbstractItemView.ScrollHint.EnsureVisible)
-        self._shown_path = current
+        model.refresh(paths, listed, current)
+        if changed:
+            self.table.verticalScrollBar().setValue(scroll)
+        if selected:
+            selection = self.table.selectionModel()
+            for i, path in enumerate(paths):
+                if path in selected:
+                    selection.select(model.index(i, 0),
+                                     QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        if current != previous and current in paths:
+            self.table.scrollTo(model.index(paths.index(current), 0), QAbstractItemView.ScrollHint.EnsureVisible)
 
-    def _path(self, row: int) -> Path | None:
-        item = self.table.item(row, 1)
-        value = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
-        return Path(value) if value else None
-
-    def _item_changed(self, item: QTableWidgetItem) -> None:
-        if self._syncing or item.column() != self.FIT_COLUMN:
-            return
-        path = self._path(item.row())
-        if path is not None:
-            self.tracker.set_use(path, item.checkState() == Qt.CheckState.Checked)
-
-    def _double_clicked(self, row: int, column: int) -> None:
-        if column == self.FIT_COLUMN:
-            return
-        path = self._path(row)
-        if path is not None and not self.tracker.show(path):
-            self.tracker.context.toast("该文件不在当前文件列表中")
+    def _double_clicked(self, index: QModelIndex) -> None:
+        if index.isValid() and index.column() != self.table_model.FIT_COLUMN:
+            if not self.tracker.show(self.table_model.paths[index.row()]):
+                self.tracker.context.toast("该文件不在当前文件列表中")
 
     def selected_paths(self) -> list[Path]:
-        return [p for p in (self._path(i.row()) for i in self.table.selectionModel().selectedRows()) if p]
+        return [self.table_model.paths[index.row()] for index in self.table.selectionModel().selectedRows()]
 
     def delete_selected(self) -> None:
         if not self.tracker.remove(self.selected_paths()):
