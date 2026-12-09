@@ -64,7 +64,7 @@ KIND_TEXT = {"click": "单击", "manual": "手动", "auto": "自动"}
 DEFAULTS = {
     "model": "linear", "coords": "pixel", "time_mode": "auto", "time_key": "DATE-OBS",
     "time_meaning": "start", "time_unit": "auto", "exposure_key": "EXPTIME",
-    "auto": False, "radius": 8.0, "hud": True,
+    "auto": False, "winpos": True, "radius": 8.0, "hud": True,
 }
 _CHOICES = {"model": MODELS, "coords": COORDS, "time_mode": TIME_MODES, "time_meaning": MEANINGS, "time_unit": UNITS}
 
@@ -467,6 +467,7 @@ class Position:
     lat: float | None = None
     radius: float = MANUAL_RADIUS
     snr: float | None = None
+    r50: float | None = None  # half-light radius SEP measured, sizes the winpos window on other frames
 
 
 @dataclass(frozen=True)
@@ -475,6 +476,21 @@ class Prediction:
     y: float
     error: float | None  # 1σ per axis in pixels; None while the model has no spare positions
     t: float
+
+
+@dataclass(frozen=True)
+class Search:
+    """Looking for the target near a prediction: ``result`` is sep_centroid's measurement, ``reason`` why it
+    does not count (empty when it does)."""
+
+    prediction: Prediction
+    radius: float
+    result: object = None
+    reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.reason and self.result is not None
 
 
 @dataclass
@@ -741,6 +757,7 @@ class MovingTargetTracker:
         self.dismissed: set[Path] = set()  # files whose target the user removed: not detected again
         self.headers = HeaderCache()
         self.solution: Solution | None = None
+        self.preview: Search | None = None  # winpos re-detection on the frame shown, when not fitted
         self.panel: TrackPanel | None = None
         self.hud = context.hud()
         self.hud.set_title(TITLE)
@@ -770,13 +787,11 @@ class MovingTargetTracker:
         updated = check_settings({**self.settings, **changes})
         if updated == self.settings:
             return
-        auto_switched_on = updated["auto"] and not self.settings["auto"]
         self.settings = updated
         self.context.set_setting(SETTINGS_KEY, json.dumps(updated))
         self.hud_action.setChecked(updated["hud"])
         self.solution = self._solve()
-        if auto_switched_on:
-            self._detect_here()
+        self._detect_here()  # a new prediction, method or radius: try the frame shown again (自动优化 only)
         self.refresh()
 
     # --------------------------------------------------------------- frames
@@ -830,7 +845,7 @@ class MovingTargetTracker:
         result = self.centroid.measure_at(frame.data, x, y)
         if result.ok:
             position = Position(frame.path, result.x, result.y, "click", hdu=frame.hdu, plane=frame.plane,
-                                radius=result.radius(), snr=result.snr)
+                                radius=result.radius(), snr=result.snr, r50=result.r50)
         else:
             position = Position(frame.path, float(x), float(y), "manual", hdu=frame.hdu, plane=frame.plane)
             self.context.toast(f"未找到源，按单击位置记录（{result.reason}）")
@@ -864,21 +879,54 @@ class MovingTargetTracker:
         return self.context.show_file(path)
 
     # ------------------------------------------------------------ detection
+    def track_r50(self) -> float | None:
+        """The target's half-light radius: the median of the positions SEP measured."""
+        sizes = [p.r50 for p in self.positions.values() if p.r50 is not None]
+        return float(np.median(sizes)) if sizes else None
+
+    def search(self, data: np.ndarray, prediction: Prediction) -> Search:
+        """Look for the target near ``prediction`` on ``data``, by winpos from the prediction or by extraction."""
+        radius = self.search_radius(prediction)
+        height, width = data.shape
+        if not (-0.5 <= prediction.x < width - 0.5 and -0.5 <= prediction.y < height - 0.5):
+            return Search(prediction, radius, None, "预测位置在图像之外")
+        if self.settings["winpos"]:
+            result = self.centroid.refine_at(data, prediction.x, prediction.y, r50=self.track_r50(),
+                                             max_offset=radius)
+        else:
+            result = self.centroid.measure_at(data, prediction.x, prediction.y, max_offset=radius)
+        if not result.ok:
+            return Search(prediction, radius, result, result.reason)
+        offset = math.hypot(result.x - prediction.x, result.y - prediction.y)
+        if offset > radius:
+            return Search(prediction, radius, result, f"离预测 {offset:.1f} px，超出搜索半径 {radius:.1f} px")
+        return Search(prediction, radius, result)
+
     def _detect(self, path: Path, data: np.ndarray, wcs, hdu: int | None, plane: int) -> Position | None:
         """The target near its predicted position on ``path``; None when the prediction finds nothing."""
         prediction = predict(self.solution, path, wcs)
         if prediction is None:
             return None
-        height, width = data.shape
-        if not (-0.5 <= prediction.x < width - 0.5 and -0.5 <= prediction.y < height - 0.5):
+        found = self.search(data, prediction)
+        if not found.ok:
             return None
-        radius = self.search_radius(prediction)
-        result = self.centroid.measure_at(data, prediction.x, prediction.y, max_offset=radius)
-        if not result.ok or math.hypot(result.x - prediction.x, result.y - prediction.y) > radius:
-            return None
+        result = found.result
         position = Position(path, result.x, result.y, "auto", hdu=hdu, plane=plane,
-                            radius=result.radius(), snr=result.snr)
+                            radius=result.radius(), snr=result.snr, r50=result.r50)
         return self._set_world(position, wcs)
+
+    def _preview(self) -> Search | None:
+        """With winpos re-detection on: the search on the frame shown when it has no position.
+
+        With 自动优化 off it is drawn and listed but not fitted; with it on, a
+        successful search is already a position, so this only explains a miss.
+        """
+        frame = self.context.frame()
+        if (not self.settings["winpos"] or frame is None or not frame.is_fits
+                or frame.data is None or frame.path in self.positions or frame.path in self.dismissed):
+            return None
+        prediction = predict(self.solution, frame.path, frame.wcs)
+        return self.search(frame.data, prediction) if prediction is not None else None
 
     def _detect_here(self) -> Position | None:
         frame = self.context.frame()
@@ -960,6 +1008,7 @@ class MovingTargetTracker:
     # ------------------------------------------------------------- display
     def refresh(self) -> None:
         self.solution = self._solve()
+        self.preview = self._preview()
         self._draw()
         self._update_hud()
         if self.panel is not None and self.panel.isVisible():
@@ -1019,6 +1068,9 @@ class MovingTargetTracker:
             point = self._on_frame(position, frame.wcs)
             if point is not None:
                 overlay.add_circle(*point, 1.0, OTHER_COLOR, 1.0)
+        if self.preview is not None and self.preview.ok:
+            found = self.preview.result
+            overlay.add_circle(found.x, found.y, found.radius(), COLORS["auto"], 1.5, dashed=True)
         prediction = predict(solution, frame.path, frame.wcs)
         if prediction is not None:
             overlay.add_circle(prediction.x, prediction.y, self.search_radius(prediction), PREDICTION_COLOR, 1.2,
@@ -1067,6 +1119,13 @@ class MovingTargetTracker:
             rows.append(("预测", f"{prediction.x + 1:.2f}, {prediction.y + 1:.2f}{error}"))
         if position is not None and solution.residuals and frame.path in solution.residuals:
             rows.append(("残差", f"{solution.residuals[frame.path]:.2f} {solution.unit}"))
+        if self.preview is not None:
+            if self.preview.ok:
+                found = self.preview.result
+                offset = math.hypot(found.x - self.preview.prediction.x, found.y - self.preview.prediction.y)
+                rows.append(("重新检测", f"{found.x + 1:.2f}, {found.y + 1:.2f}（离预测 {offset:.2f} px）"))
+            else:
+                rows.append(("重新检测", f"未找到：{self.preview.reason}"))
         if prediction is not None:
             rows.append(("速度", rate_text(solution, prediction.t)))
         return rows
@@ -1205,6 +1264,10 @@ class TrackPanel(QDialog):
         root.addWidget(time_box)
 
         options = QHBoxLayout()
+        self.winpos_check = QCheckBox("winpos 重新检测", self)
+        self.winpos_check.setToolTip("在预测位置直接用 sep.winpos 迭代求窗口质心，不先做源提取：低于提取阈值的暗目标也能定位，"
+                                     "窗口大小取已测位置的半光半径。关闭时先用 sep.extract 找源再定质心。\n"
+                                     "勾选“自动优化”时，检测到的位置加入拟合；不勾选时只在图上用蓝色虚线圈和 HUD 显示，不加入拟合。")
         self.auto_check = QCheckBox("自动优化", self)
         self.auto_check.setToolTip("位置数达到模型最少数量后，翻到没有位置的帧时在预测处用 SEP 检测；"
                                    "在搜索半径内检测到的位置加入拟合。预测位置本身不参与拟合。")
@@ -1215,6 +1278,7 @@ class TrackPanel(QDialog):
         self.radius_spin.setToolTip("在预测位置周围检测的半径。位置数多于模型最少数量后，改用 4 倍预测误差"
                                     f"（至少 {GATE_FLOOR:g} px），但不超过此值")
         self.hud_check = QCheckBox("在图像上显示 HUD", self)
+        options.addWidget(self.winpos_check)
         options.addWidget(self.auto_check)
         options.addWidget(QLabel("搜索半径", self))
         options.addWidget(self.radius_spin)
@@ -1252,6 +1316,7 @@ class TrackPanel(QDialog):
         for edit in (self.key_edit, self.exposure_edit):
             edit.editingFinished.connect(self._controls_changed)
         self.auto_check.toggled.connect(self._controls_changed)
+        self.winpos_check.toggled.connect(self._controls_changed)
         self.hud_check.toggled.connect(self._controls_changed)
         self.radius_spin.valueChanged.connect(self._controls_changed)
         self.table.itemChanged.connect(self._item_changed)
@@ -1278,7 +1343,8 @@ class TrackPanel(QDialog):
             "time_mode": self.time_combo.currentData(), "time_key": self.key_edit.text() or DEFAULTS["time_key"],
             "time_meaning": self.meaning_combo.currentData(), "time_unit": self.unit_combo.currentData(),
             "exposure_key": self.exposure_edit.text(), "auto": self.auto_check.isChecked(),
-            "radius": self.radius_spin.value(), "hud": self.hud_check.isChecked(),
+            "winpos": self.winpos_check.isChecked(), "radius": self.radius_spin.value(),
+            "hud": self.hud_check.isChecked(),
         })
 
     def _sync_controls(self) -> None:
@@ -1291,6 +1357,7 @@ class TrackPanel(QDialog):
             if not edit.hasFocus():  # keep what the user is typing
                 edit.setText(s[key])
         self.auto_check.setChecked(s["auto"])
+        self.winpos_check.setChecked(s["winpos"])
         self.radius_spin.setValue(s["radius"])
         self.hud_check.setChecked(s["hud"])
         by_key = s["time_mode"] == "key"
@@ -1451,9 +1518,9 @@ def register(context):
     try:
         centroid = context.service("sep_centroid")
     except LookupError as exc:
-        raise RuntimeError("需要 sep_centroid 1.3.0 或更新") from exc
-    if not callable(getattr(centroid, "measure_at", None)):
-        raise RuntimeError("需要 sep_centroid 1.3.0 或更新")
+        raise RuntimeError("需要 sep_centroid 1.4.0 或更新") from exc
+    if not all(callable(getattr(centroid, name, None)) for name in ("measure_at", "refine_at")):
+        raise RuntimeError("需要 sep_centroid 1.4.0 或更新")
     tracker = MovingTargetTracker(context, centroid)
     context.provide("moving_target", tracker)
     return tracker

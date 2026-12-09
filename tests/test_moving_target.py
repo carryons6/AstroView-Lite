@@ -300,10 +300,11 @@ def mt_loaded():
 
 
 def write_sequence(folder: Path, count=6, *, dated=True, exposures=(30, 90, 30, 60, 120, 30), static=(130, 95),
-                   neighbours=None):
+                   neighbours=None, fluxes=None):
     """FITS frames, one every 300 s, with a target moving 0.05 px/s right and 0.02 px/s up at mid-exposure.
 
-    ``neighbours`` maps a frame index to (dx, dy, flux) of a star beside the target on that frame.
+    ``neighbours`` maps a frame index to (dx, dy, flux) of a star beside the target on that frame;
+    ``fluxes`` a frame index to the target's flux there (default 6000).
     """
     folder.mkdir(parents=True, exist_ok=True)
     truth = {}
@@ -312,7 +313,8 @@ def write_sequence(folder: Path, count=6, *, dated=True, exposures=(30, 90, 30, 
         start = 300.0 * i
         mid = start + exposure / 2
         x, y = 25 + 0.05 * mid, 20 + 0.02 * mid
-        data = star((120, 160), x, y, seed=10 + i) + star((120, 160), *static, seed=50 + i) - 100
+        flux = (fluxes or {}).get(i, 6000.0)
+        data = star((120, 160), x, y, flux=flux, seed=10 + i) + star((120, 160), *static, seed=50 + i) - 100
         if neighbours and i in neighbours:
             dx, dy, flux = neighbours[i]
             data += star((120, 160), x + dx, y + dy, flux=flux, noise=0, background=0)
@@ -399,9 +401,15 @@ class TrackerTests(unittest.TestCase):
             cross, = self.shapes(OverlayCross)
             self.assertAlmostEqual(cross.x, prediction.x + 0.5)
             self.assertAlmostEqual(cross.y, self.window.frame.height - prediction.y - 0.5)
-            dashed = [s for s in self.shapes(OverlayCircle) if s.dashed]
+            dashed = [s for s in self.shapes(OverlayCircle) if s.dashed and s.color.name() == mt.PREDICTION_COLOR]
             self.assertEqual(len(dashed), 1)
             self.assertEqual(dashed[0].radius, 8.0)
+            # winpos re-detection (on by default) is drawn but not fitted while 自动优化 is off.
+            redetected, = [s for s in self.shapes(OverlayCircle) if s.dashed and s.color.name() == "#4fc3f7"]
+            self.assertLess(math.hypot(redetected.x - 0.5 - truth[path][0],
+                                       self.window.frame.height - redetected.y - 0.5 - truth[path][1]), 0.1)
+            self.assertTrue(dict(self.tracker.hud_rows())["重新检测"].endswith("px）"))
+            self.assertNotIn(path, self.tracker.positions)
             self.assertEqual(len(self.shapes(OverlayLine)), 1)
             self.assertEqual(len([s for s in self.shapes(OverlayCircle) if not s.dashed]), 2)  # other marks
         rows = dict(self.tracker.hud_rows())
@@ -462,7 +470,7 @@ class TrackerTests(unittest.TestCase):
         frames = list(truth)
         self.open(self.dir / "seq")
         x, y = truth[frames[4]]
-        blended = self.tracker.centroid.measure_at(fits.getdata(frames[4]), x, y, max_offset=8)
+        blended = self.tracker.centroid.measure_at(fits.getdata(frames[4], memmap=False), x, y, max_offset=8)
         self.assertGreater(math.hypot(blended.x - x, blended.y - y), 3)  # SEP's centroid lands on the star
         for path in frames[:3]:
             self.mark_near(truth, path)
@@ -482,6 +490,54 @@ class TrackerTests(unittest.TestCase):
         self.assertGreater(math.hypot(self.tracker.positions[frames[4]].x - x,
                                       self.tracker.positions[frames[4]].y - y), 3)
         self.assertGreater(self.tracker.solution.residuals[frames[4]], 0.1)
+
+    def test_winpos_finds_a_faint_target_and_can_be_switched_off(self):
+        truth = write_sequence(self.dir / "seq", count=5, fluxes={3: 120.0})
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        x, y = truth[frames[3]]
+        data = fits.getdata(frames[3], memmap=False)
+        self.assertFalse(self.tracker.centroid.measure_at(data, x, y).ok)  # below the extraction threshold
+        for path in frames[:3]:
+            self.mark_near(truth, path)
+        self.assertAlmostEqual(self.tracker.track_r50(), 1.1774 * 1.5, delta=0.2)
+        # Preview only (自动优化 off): drawn and in the HUD, not fitted.
+        self.go(frames[3])
+        self.assertTrue(self.tracker.preview.ok, self.tracker.preview.reason)
+        self.assertNotIn(frames[3], self.tracker.positions)
+        # Switched off: extraction is used and finds nothing; nothing is drawn or listed.
+        with mock.patch.object(self.tracker.centroid, "refine_at", wraps=self.tracker.centroid.refine_at) as winpos:
+            self.tracker.update_settings({"winpos": False})
+            self.assertIsNone(self.tracker.preview)
+            self.assertNotIn("重新检测", dict(self.tracker.hud_rows()))
+            self.tracker.update_settings({"auto": True})
+            self.assertNotIn(frames[3], self.tracker.positions)
+            winpos.assert_not_called()
+            # winpos on with 自动优化 on, but a threshold above the target's SNR: no position, the HUD says why.
+            self.tracker.centroid.set_params({"detect_sigma": 50})
+            self.tracker.update_settings({"winpos": True})
+            winpos.assert_called()
+        self.assertNotIn(frames[3], self.tracker.positions)
+        self.assertFalse(self.tracker.preview.ok)
+        self.assertIn("低于检测阈值 50.0", dict(self.tracker.hud_rows())["重新检测"])
+        # The usual threshold: back on the frame, the re-detection joins the fit.
+        self.tracker.centroid.reset()
+        self.go(frames[2])
+        self.go(frames[3])
+        found = self.tracker.positions[frames[3]]
+        self.assertEqual(found.kind, "auto")
+        self.assertLess(math.hypot(found.x - x, found.y - y), 0.5)
+        self.assertEqual(len(self.tracker.solution.usable), 4)
+        self.assertIsNone(self.tracker.preview)  # now a position: nothing left to preview
+        self.tracker.remove([frames[3]])
+        self.go(frames[2])
+        self.go(frames[3])
+        self.assertIsNone(self.tracker.preview)  # removed by the user: not searched again
+        self.assertNotIn(frames[3], self.tracker.positions)
+        self.tracker.open_panel()
+        self.assertTrue(self.tracker.panel.winpos_check.isChecked())
+        self.tracker.panel.winpos_check.setChecked(False)
+        self.assertFalse(self.tracker.settings["winpos"])
 
     def test_equal_spacing_without_times_and_panel(self):
         truth = write_sequence(self.dir / "plain", count=5, dated=False, exposures=(60,))
@@ -564,11 +620,11 @@ class TrackerTests(unittest.TestCase):
             mt.register(context)
         context = mock.Mock()
         context.service.side_effect = LookupError("none")
-        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.3.0"):
+        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.4.0"):
             mt.register(context)
         context.service.side_effect = None
-        context.service.return_value = object()
-        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.3.0"):
+        context.service.return_value = mock.Mock(spec=["measure_at"])  # sep_centroid 1.3.0
+        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.4.0"):
             mt.register(context)
 
 

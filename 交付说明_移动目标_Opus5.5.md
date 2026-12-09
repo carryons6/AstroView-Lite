@@ -74,7 +74,7 @@
 | `src/astroview_lite/plugins.py` | 对应的 host 方法；叠加层改为通用形状 |
 | `src/astroview_lite/canvas.py` | `OverlayCross`、`OverlayLine`、虚线；绘制分形状处理 |
 | `src/astroview_lite/window.py` | `file_list()`、`show_file()` |
-| `plugin-examples/sep_centroid/` | `measure_at()`，版本 1.3.0 |
+| `plugin-examples/sep_centroid/` | `measure_at()`（1.3.0）、`refine()`/`refine_at()`（1.4.0） |
 | `src/astroview_lite/__init__.py`、`pyproject.toml` | 版本 0.3.0 |
 | `scripts/build_plugins.ps1`、`scripts/plugin_acceptance.py` | 插件包与验收清单加入 `moving_target` |
 | `README.md`、`scripts/portable/plugins/README.txt` | 用法说明 |
@@ -130,3 +130,34 @@
 - **交互**：
   - 跟踪全部帧在界面线程中逐个读取完整文件，大图会较慢，可随时停止。
   - 文件夹中增删文件后，面板表格要等下一次刷新（翻页、改设置、标记等）才更新。
+
+## 六、追加：预测位置用 winpos 重新检测（提交 `1ea0617` 之后）
+
+**依据：**用户要求“预测位置自动用 sep_winpos 重新检测，用户可以选择开关这个功能”。
+
+- **`sep_centroid` 1.4.0**
+  - 新增 `refine(sep, data, x, y, params, *, r50, max_offset, wcs)`：从给定位置直接调用 `sep.winpos`，不做 `sep.extract`。
+    - 窗口按 winpos 参数取值，`r50` 用调用方给的半光半径（默认 1.5 px）。
+    - 以下情况拒收：winpos 标志为全遮挡或非正；质心移动超过 `max_offset`；孔径通量不为正；孔径信噪比低于检测阈值。
+  - 服务新增 `refine_at()`，不画圈，也不改变“上次结果”。
+  - 切片与背景扣除提成 `_cutout()`，`_detect()` 与 `refine()` 共用，行为不变。
+- **`moving_target`**（现在需要 `sep_centroid` 1.4.0）
+  - 面板新增勾选框“winpos 重新检测”，默认开，设置键为 `winpos`。
+    - 开：在预测处检测时用 `refine_at`，窗口大小取各已测位置 r50 的中位数。位置现在记录 SEP 测得的 `r50`。
+    - 关：沿用 `measure_at`（先提取源，再定质心）。
+  - “自动优化”关闭时，重新检测只用于显示，不加入拟合：
+    - 当前帧画蓝色虚线圈；
+    - HUD 显示“重新检测：坐标（离预测 x px）”，或“未找到：原因”。
+  - “自动优化”开启时，检测到的位置加入拟合；没检测到时，HUD 写明原因（如信噪比不足、超出搜索半径）。“跟踪全部帧”使用同一方法。
+  - 改设置后都会对当前帧重试自动检测，此前只有打开“自动优化”时才重试。此后，在“自动优化”已开的情况下切换检测方法，当前帧会立即重新检测。
+- **验证**
+  - 全量单测 255 项通过，新增 2 项：
+    - `refine` 的收敛、暗目标、纯噪声、移动过远、越界；
+    - 窗口中的暗目标：提取法找不到，winpos 找到；仅显示与加入拟合两种模式；开关切换。
+  - 合成数据：比提取阈值暗的目标（`measure` 失败）由 `refine` 定到 0.23–0.5 px 以内，信噪比约 5.7。
+  - 紧挨亮星的混叠情况（6 px、亮 10 倍），winpos 窗口同样滑到亮星上，仍靠搜索半径拒收。
+  - 姚安 `1208/J/OBJ21`：结果与提取法一致。线性模型 61/62 帧；二次模型 64/64 帧，残差 rms 0.82 px。
+- **打包与冻结版验证**：主程序代码没有变化。因为随附的 README 和插件目录说明改了，便携版也重新打包了：255 项单测、PyInstaller 和冒烟测试全部通过，zip 中是最新的 README。
+  - 插件包重新生成，与源码一致。
+  - `plugin_acceptance.py` 结果 `ok: true`，包括 SEP HUD 测量与源码逐字段一致，说明 `_cutout()` 重构没有改变结果。
+  - 冻结版中运行移动目标的驱动（这次默认用 winpos）：5/5 帧，最大误差 0.013 px，CSV 正常。
