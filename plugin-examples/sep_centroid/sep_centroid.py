@@ -15,6 +15,7 @@ from PySide6.QtGui import QKeySequence
 LOG = logging.getLogger("astroview_lite.sep_centroid")
 SETTINGS_KEY = "measurement/v1"
 MAX_FOOTPRINT = 0.25
+DEFAULT_R50 = 1.5  # px, refine()'s half-light radius when the caller knows none
 COLOR = "#33dd55"
 LINE_WIDTH = 2.0
 
@@ -124,24 +125,44 @@ class Measurement:
         return max(self.params["min_radius"], self.params["radius_per_r50"] * self.r50)
 
 
-def _detect(sep, data, attempt, half):
-    p = attempt.params
-    x, y = attempt.click
+@dataclass(frozen=True)
+class _Cutout:
+    """A background-subtracted square around a position: offsets, pixels, mask and background."""
+
+    x0: int
+    y0: int
+    sub: np.ndarray
+    mask: np.ndarray
+    background: object
+
+
+def _cutout(sep, data, x, y, half) -> _Cutout | str:
+    """The cutout of half-width ``half`` around (x, y), or why there is none."""
     h, w = data.shape
     cx, cy = int(round(x)), int(round(y))
     x0, y0 = max(0, cx - half), max(0, cy - half)
     cut = np.array(data[y0:min(h, cy + half + 1), x0:min(w, cx + half + 1)],
                    dtype=np.float64, order="C", copy=True)
     if min(cut.shape) < 5:
-        return replace(attempt, reason="切片过小，无法测量背景")
+        return "切片过小，无法测量背景"
     bad = ~np.isfinite(cut)
     if bad.all():
-        return replace(attempt, reason="切片中没有有限像素")
+        return "切片中没有有限像素"
     mask = bad.astype(np.uint8)
     cut[bad] = 0.0
     background = sep.Background(cut, mask=mask, bw=cut.shape[1], bh=cut.shape[0], fw=1, fh=1)
     sub = cut - background.back()
     sub[bad] = 0.0
+    return _Cutout(x0, y0, sub, mask, background)
+
+
+def _detect(sep, data, attempt, half):
+    p = attempt.params
+    x, y = attempt.click
+    found = _cutout(sep, data, x, y, half)
+    if isinstance(found, str):
+        return replace(attempt, reason=found)
+    x0, y0, sub, mask, background = found.x0, found.y0, found.sub, found.mask, found.background
     rms = noise = float(background.globalrms)
     no_source = f"未检测到源（阈值 {p['detect_sigma']:.1f}σ）"
     if not (math.isfinite(noise) and noise > 0):
@@ -184,7 +205,7 @@ def _detect(sep, data, attempt, half):
                    theta=math.degrees(source["theta"]), peak=float(source["peak"]),
                    background=float(background.globalback), rms=rms, npix=int(source["npix"]),
                    n_sources=len(sources), winpos_converged=bool(converged), cutout=2 * half + 1,
-                   cutout_shape=cut.shape)
+                   cutout_shape=sub.shape)
 
 
 def _photometry(sep, data, m):
@@ -243,6 +264,59 @@ def measure(sep, data: np.ndarray, x: float, y: float, params=None, *, wcs=None)
         return replace(attempt, reason=f"孔径测光失败：{exc}")
     ra, dec = _radec(wcs, best.x, best.y)
     return replace(best, ra=ra, dec=dec, flux=flux, flux_err=error, snr=snr,
+                   elapsed_ms=(perf_counter() - start) * 1000)
+
+
+def refine(sep, data: np.ndarray, x: float, y: float, params=None, *, r50=None, max_offset=None,
+           wcs=None) -> Measurement:
+    """Windowed centroid (``sep.winpos``) started at (x, y), without source extraction (1.4.0).
+
+    For a position already known to within a few pixels, such as a moving
+    target's predicted place: no detection threshold has to be crossed first,
+    and a bright neighbour that extraction would merge with the target only
+    pulls the small window a little. The window follows the winpos parameters,
+    with ``r50`` (the target's half-light radius from earlier measurements,
+    default DEFAULT_R50) in place of a measured one. Fails when winpos rejects
+    the solution, moves further than ``max_offset`` (default: the matching
+    distance), or the aperture signal-to-noise ratio is below the detection
+    threshold.
+    """
+    start = perf_counter()
+    p = DEFAULTS if params is None else MappingProxyType(_changed(DEFAULTS, params))
+    attempt = Measurement(False, "", (float(x), float(y)), p)
+    if (data.ndim != 2 or not (math.isfinite(x) and math.isfinite(y))
+            or not (-0.5 <= x < data.shape[1] - 0.5 and -0.5 <= y < data.shape[0] - 0.5)):
+        return replace(attempt, reason="起点在图像范围之外")
+    r50 = float(r50) if r50 is not None and math.isfinite(r50) and r50 > 0 else DEFAULT_R50
+    limit = p["max_offset"] if max_offset is None else float(max_offset)
+    try:
+        found = _cutout(sep, data, x, y, p["small_half"])
+        if isinstance(found, str):
+            return replace(attempt, reason=found)
+        factor_mode = p["winpos_mode"] == "factor"
+        sigma = p["winpos_factor"] * r50 if factor_mode else p["winpos_sigma"]
+        options = {} if factor_mode and p["winpos_factor"] == DEFAULTS["winpos_factor"] else {"minsig": 0.0}
+        wx, wy, flags = sep.winpos(found.sub, np.array([x - found.x0]), np.array([y - found.y0]),
+                                   np.array([sigma]), mask=found.mask, **options)
+        wx, wy = float(wx[0]) + found.x0, float(wy[0]) + found.y0
+        rejected = int(flags[0]) & (int(sep.APER_ALLMASKED) | int(sep.APER_NONPOSITIVE))
+        if rejected or not (math.isfinite(wx) and math.isfinite(wy)):
+            return replace(attempt, reason="winpos 未能收敛")
+        moved = math.hypot(wx - x, wy - y)
+        if moved > limit:
+            return replace(attempt, reason=f"winpos 质心离起点 {moved:.1f} px，超过 {limit:g} px")
+        found_at = replace(attempt, ok=True, x=wx, y=wy, r50=r50, fwhm=2 * r50,
+                           background=float(found.background.globalback), rms=float(found.background.globalrms),
+                           winpos_converged=True, cutout=2 * p["small_half"] + 1, cutout_shape=found.sub.shape)
+        flux, error, snr = _photometry(sep, data, found_at)
+    except (ValueError, RuntimeError, OverflowError, FloatingPointError) as exc:
+        return replace(attempt, reason=f"SEP 测量失败：{exc}")
+    if flux is None or flux <= 0:
+        return replace(attempt, reason="窗口内没有高于背景的信号")
+    if snr is not None and snr < p["detect_sigma"]:
+        return replace(attempt, reason=f"信噪比 {snr:.1f} 低于检测阈值 {p['detect_sigma']:.1f}")
+    ra, dec = _radec(wcs, wx, wy)
+    return replace(found_at, ra=ra, dec=dec, flux=flux, flux_err=error, snr=snr,
                    elapsed_ms=(perf_counter() - start) * 1000)
 
 
@@ -357,6 +431,25 @@ class CentroidService:
     def last(self):
         self._sync_frame()
         return self._last
+
+    def measure_at(self, data, x, y, *, wcs=None, max_offset=None):
+        """Measure with the current parameters without drawing or changing the last result (1.3.0).
+
+        ``data`` is a 2-D FITS array (any frame, not only the one shown) and
+        (x, y) a zero-based pixel position on it. ``max_offset`` replaces the
+        matching distance in pixels (clipped to its allowed range); the
+        result may still lie up to four semi-major axes away, so callers that
+        need a strict radius check the distance themselves.
+        """
+        params = dict(self._params)
+        if max_offset is not None:
+            spec = BY_NAME["max_offset"]
+            params["max_offset"] = float(min(spec.maximum, max(spec.minimum, max_offset)))
+        return measure(self._sep, np.asarray(data), x, y, params, wcs=wcs)
+
+    def refine_at(self, data, x, y, *, r50=None, wcs=None, max_offset=None):
+        """:func:`refine` (winpos from a known position) with the current parameters; draws nothing (1.4.0)."""
+        return refine(self._sep, np.asarray(data), x, y, self._params, r50=r50, max_offset=max_offset, wcs=wcs)
 
     def _run(self, frame, x, y, *, replace_last=False):
         result = measure(self._sep, frame.data, x, y, self._params, wcs=frame.wcs)

@@ -54,6 +54,31 @@ class OverlayCircle:
     radius: float  # image pixels
     color: QColor
     width: float = 2.0  # logical pixels at every zoom
+    dashed: bool = False
+
+
+@dataclass
+class OverlayCross:
+    """An upright cross centred on an image position; ``size`` is the arm length in logical pixels."""
+
+    x: float
+    y: float
+    size: float
+    color: QColor
+    width: float = 2.0
+
+
+@dataclass
+class OverlayLine:
+    """A polyline through image positions (at least two)."""
+
+    points: tuple[tuple[float, float], ...]
+    color: QColor
+    width: float = 1.5
+    dashed: bool = False
+
+
+OverlayShape = OverlayCircle | OverlayCross | OverlayLine
 
 
 @dataclass(frozen=True)
@@ -68,6 +93,11 @@ class HudPanel:
     rows: tuple[tuple[str, str], ...] = ()
     order: int = 0  # panels are stacked by order, then by key
     clickable: bool = False
+
+
+def _bounds(points: list[QPointF], margin: float) -> QRectF:
+    xs, ys = [p.x() for p in points], [p.y() for p in points]
+    return QRectF(min(xs) - margin, min(ys) - margin, max(xs) - min(xs) + 2 * margin, max(ys) - min(ys) + 2 * margin)
 
 
 class ImageCanvas(QWidget):
@@ -111,7 +141,7 @@ class ImageCanvas(QWidget):
         self._busy_text = ""
         self._toast = ""
         self._marker: QPointF | None = None
-        self._overlays: dict[str, list[OverlayCircle]] = {}
+        self._overlays: dict[str, list[OverlayShape]] = {}
         self._huds: dict[str, HudPanel] = {}
         self._hud_cache: tuple[tuple, list] | None = None  # (inputs, layout)
         self._hud_press: str | None = None  # panel under a left press
@@ -230,15 +260,15 @@ class ImageCanvas(QWidget):
         self._marker = QPointF(point) if point is not None else None
         self.update()
 
-    def set_overlay(self, key: str, circles: list[OverlayCircle]) -> None:
+    def set_overlay(self, key: str, shapes: list[OverlayShape]) -> None:
         """Replace the shapes of one layer (e.g. one plugin's); an empty list removes the layer."""
-        if circles:
-            self._overlays[key] = list(circles)
+        if shapes:
+            self._overlays[key] = list(shapes)
         else:
             self._overlays.pop(key, None)
         self.update()
 
-    def overlay(self, key: str) -> list[OverlayCircle]:
+    def overlay(self, key: str) -> list[OverlayShape]:
         return list(self._overlays.get(key, []))
 
     def set_hud(self, key: str, panel: HudPanel | None) -> None:
@@ -732,17 +762,34 @@ class ImageCanvas(QWidget):
         view = QRectF(self.rect())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for circles in self._overlays.values():
-            for circle in circles:
-                centre = origin + QPointF(circle.x, circle.y) * self._scale
-                radius = max(MIN_OVERLAY_RADIUS, circle.radius * self._scale)
-                reach = radius + circle.width
+        for shapes in self._overlays.values():
+            for shape in shapes:
+                pen = QPen(shape.color, shape.width)
+                pen.setCosmetic(True)
+                if getattr(shape, "dashed", False):
+                    pen.setStyle(Qt.PenStyle.DashLine)
+                if isinstance(shape, OverlayLine):
+                    points = [origin + QPointF(x, y) * self._scale for x, y in shape.points]
+                    if len(points) < 2 or not view.intersects(_bounds(points, shape.width)):
+                        continue
+                    painter.setPen(pen)
+                    painter.drawPolyline(points)
+                    continue
+                centre = origin + QPointF(shape.x, shape.y) * self._scale
+                if isinstance(shape, OverlayCross):
+                    reach = shape.size + shape.width
+                else:
+                    radius = max(MIN_OVERLAY_RADIUS, shape.radius * self._scale)
+                    reach = radius + shape.width
                 if not view.intersects(QRectF(centre.x() - reach, centre.y() - reach, 2 * reach, 2 * reach)):
                     continue
-                pen = QPen(circle.color, circle.width)
-                pen.setCosmetic(True)
                 painter.setPen(pen)
-                painter.drawEllipse(centre, radius, radius)
+                if isinstance(shape, OverlayCross):
+                    arm = shape.size
+                    painter.drawLine(QPointF(centre.x() - arm, centre.y()), QPointF(centre.x() + arm, centre.y()))
+                    painter.drawLine(QPointF(centre.x(), centre.y() - arm), QPointF(centre.x(), centre.y() + arm))
+                else:
+                    painter.drawEllipse(centre, radius, radius)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
     def _paint_marker(self, painter: QPainter) -> None:

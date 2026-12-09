@@ -119,6 +119,31 @@ class MeasureTests(unittest.TestCase):
             self.assertIsNone(result.x)
             self.assertIsNone(result.snr)
 
+    def test_refine_starts_winpos_at_a_known_position(self):
+        refine = load_example("sep_centroid").refine
+        data = star((80, 100), 50.3, 40.6, 1.5)
+        for start in ((51.2, 39.9), (49.5, 41.4)):
+            result = refine(sep, data, *start, r50=1.77)
+            self.assertTrue(result.ok, result.reason)
+            self.assertLess(np.hypot(result.x - 50.3, result.y - 40.6), 0.05)
+            self.assertTrue(result.winpos_converged and result.snr > 50)
+        self.assertEqual(refine(sep, data, 51, 40).r50, 1.5)  # the default window
+        # A faint source that extraction misses.
+        faint = star((100, 120), 60.3, 50.6, 1.5, flux=120, noise=2.0, seed=3)
+        self.assertFalse(self.measure(sep, faint, 61, 50).ok)
+        found = refine(sep, faint, 61, 50.1, r50=1.77)
+        self.assertTrue(found.ok, found.reason)
+        self.assertLess(np.hypot(found.x - 60.3, found.y - 50.6), 0.5)
+        # Nothing there, too far, outside.
+        for seed in range(5):
+            empty = refine(sep, star((60, 60), 30, 30, 1.5, flux=0.0, seed=seed), 30, 30, r50=1.5)
+            self.assertFalse(empty.ok)  # no signal, too faint, or the window wandered off
+            self.assertTrue(any(word in empty.reason for word in ("信号", "信噪比", "超过")), empty.reason)
+        far = refine(sep, data, 50.3 + 3, 40.6, r50=1.77, max_offset=1.0)
+        self.assertFalse(far.ok)
+        self.assertIn("超过 1 px", far.reason)
+        self.assertIn("图像范围之外", refine(sep, data, -3, 40).reason)
+
     def test_extract_threshold_on_weak_star(self):
         # Peak signal is 2.5 times the injected rms, prior to convolution.
         yy, xx = np.mgrid[:65, :65]
@@ -222,6 +247,34 @@ class CentroidPluginTests(unittest.TestCase):
         self.assertIs(self.host.service("sep"), sep)
         self.assertEqual(self.measure_action.shortcut().toString(), "Q")
         self.assertTrue((EXAMPLES / "sep_base" / "licenses" / "LGPL_LICENSE.txt").is_file())
+
+    def test_measure_at_draws_nothing_and_takes_a_search_distance(self):
+        api = self.host.service("sep_centroid")
+        self.open(self.write_fits(star((80, 100), 40.3, 30.6, 1.5)))
+        other = star((60, 60), 20.2, 25.7, 2.0)  # any frame, not only the one shown
+        result = api.measure_at(other, 21, 25)
+        self.assertTrue(result.ok, result.reason)
+        self.assertLess(np.hypot(result.x - 20.2, result.y - 25.7), 0.05)
+        self.assertEqual(dict(result.params), api.params())  # the current parameters
+        self.assertIsNone(api.last())
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [])
+        far = api.measure_at(other, 20.2 + 12, 25.7)
+        self.assertFalse(far.ok)
+        self.assertIn("超过", far.reason)
+        self.assertTrue(api.measure_at(other, 20.2 + 12, 25.7, max_offset=15).ok)
+        self.assertEqual(api.measure_at(other, 20, 25, max_offset=1e6).params["max_offset"], 100.0)
+        self.assertEqual(api.measure_at(other, 20, 25, max_offset=0).params["max_offset"], 1.0)
+        self.assertEqual(api.params()["max_offset"], 8.0)  # the saved parameters are unchanged
+        refined = api.refine_at(other, 21, 25, r50=2.4)
+        self.assertTrue(refined.ok, refined.reason)
+        self.assertLess(np.hypot(refined.x - 20.2, refined.y - 25.7), 0.05)
+        self.assertIsNone(api.last())
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [])
+
+    def write_fits(self, data, name="img.fits"):
+        path = self.dir / name
+        fits.PrimaryHDU(np.asarray(data, np.float32)).writeto(path)
+        return path
 
     def test_atomic_settings_repaired_persistence_and_subscription(self):
         api = self.host.service("sep_centroid")
@@ -351,7 +404,7 @@ class CentroidPluginTests(unittest.TestCase):
 
 
 class MissingSepTests(unittest.TestCase):
-    """Without SEP the two plugins stay off and the rest of the viewer works."""
+    """The viewer and independent plugins keep working without SEP."""
 
     def test_dependants_are_not_loaded(self):
         tmp = tempfile.TemporaryDirectory()
@@ -366,7 +419,7 @@ class MissingSepTests(unittest.TestCase):
         self.assertIn("找不到 SEP", host.get("sep_base").error)
         self.assertEqual(host.get("sep_centroid").status, "failed")
         self.assertIn("依赖插件 sep_base 未能加载", host.get("sep_centroid").error)
-        self.assertEqual(host.loaded(), ["png_export"])
+        self.assertCountEqual(host.loaded(), ["observatory_sites", "png_export"])
 
 
 if __name__ == "__main__":

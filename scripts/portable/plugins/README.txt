@@ -6,7 +6,9 @@
 如需手动安装，目录结构为 plugins\插件名\plugin.json。使用 SEP 质心时须同时安装
 sep_base 和 sep_centroid；使用 SEP HUD 与参数面板时还须安装 sep_hud（需要
 sep_centroid 1.1.0 及 AstroView Lite 0.2.0 或更新，按 W 开关 HUD，按 Shift+Q 或单击
-HUD 打开参数面板；移除 sep_hud 后质心测量照常工作并沿用已保存的参数）。需要移除时，
+HUD 打开参数面板；移除 sep_hud 后质心测量照常工作并沿用已保存的参数）。跟踪移动目标须安装
+moving_target（需要 sep_centroid 1.4.0 及 AstroView Lite 0.3.0 或更新，按 M 后单击目标，
+按 Shift+M 打开面板）。需要移除时，
 在管理页选中插件并点击“卸载…”；正在运行的插件在关闭所有 AstroView Lite 窗口、重新打开
 程序时删除，在此之前可点击“撤销卸载”保留。需要更新时，先卸载旧版并重新打开程序，再导入新版。
 

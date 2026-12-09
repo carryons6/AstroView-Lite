@@ -1,0 +1,9 @@
+{
+  "id": "moving_target",
+  "name": "移动目标",
+  "version": "1.1.2",
+  "api_version": 1,
+  "module": "moving_target",
+  "requires": ["sep_centroid"],
+  "description": "在序列的几帧中按 M 标出移动目标，按曝光中点时刻拟合直线（匀速或变速，默认自动选择，抗差剔除离群位置）或曲线轨迹，预测其他帧中的位置，可在预测处自动检测并加入拟合。按 Shift+M 打开面板。"
+}

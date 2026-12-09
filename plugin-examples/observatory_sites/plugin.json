@@ -1,0 +1,8 @@
+{
+  "id": "observatory_sites",
+  "name": "观测站站址",
+  "version": "1.0.0",
+  "api_version": 1,
+  "module": "observatory_sites",
+  "description": "为其他插件提供可按站名查询的只读站址目录，包含经度、纬度和海拔。"
+}

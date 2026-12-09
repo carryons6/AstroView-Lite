@@ -5,7 +5,7 @@
 1. Creates a temporary portable deployment from the supplied executable and its
    _internal runtime. Installs the entire separate plugin ZIP in that
    deployment and starts a normal instance; it claims the single-instance name.
-2. A normal launch with --new-window loads PNG export and all three SEP plugins.
+2. A normal launch with --new-window loads all plugins in the release bundle.
 3. With the normal instance running, --safe-mode opens its own window, shows the
    image and loads no plugin.
 4. A plain second launch still hands its file to the running instance.
@@ -142,8 +142,10 @@ def main() -> int:
             report = folder / "normal.json"
             code, seconds = run(exe, ["--new-window", "--report-shown", str(report), str(image)], env)
             shown = read(report) or {}
-            expected_plugins = {"png_export", "sep_base", "sep_centroid", "sep_hud"}
-            expected_actions = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…"}
+            expected_plugins = {"png_export", "sep_base", "sep_centroid", "sep_hud", "moving_target",
+                                "observatory_sites"}
+            expected_actions = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…",
+                                "标记移动目标", "移动目标面板…"}
             result["normalLoadsPlugin"] = (code == 0 and shown.get("ok") is True
                                            and set(shown.get("plugins", [])) == expected_plugins
                                            and Path(shown.get("path") or "") == image

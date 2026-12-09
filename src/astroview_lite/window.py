@@ -77,7 +77,7 @@ def _looks_complete(path: Path, size: int) -> bool:
 
 class MainWindow(QMainWindow):
     frameChanged = Signal()  # a load or render finished (successfully or not)
-    folderReady = Signal()  # initial directory listing finished (or synchronous list set)
+    folderReady = Signal()  # an initial listing is ready or a rescan changed the navigation list
     _folderScanned = Signal(int, int, object, object, bool, bool)  # queued from scanner thread
 
     def __init__(self, settings: QSettings | None = None):
@@ -517,11 +517,11 @@ class MainWindow(QMainWindow):
         self._watch(None)
         if self.act_follow.isChecked():
             self.act_follow.setChecked(False)
-        self.folderReady.emit()
         if not files:
             self._show_empty_folder(paths[0])
-            return
-        self.go_to(0, keep_view=False, direction=1)
+        else:
+            self.go_to(0, keep_view=False, direction=1)
+        self.folderReady.emit()
 
     def open_from_instance(self, paths: list[str]) -> None:
         """Files handed over by a second launch (e.g. a double-click in Explorer)."""
@@ -561,6 +561,19 @@ class MainWindow(QMainWindow):
         if direction:
             self._direction = 1 if direction > 0 else -1
         self._request(self._files[self._index], self._hdu_choice, self._plane_choice, keep_view)
+
+    def file_list(self) -> list[Path]:
+        """The files ←/→ step through, in order."""
+        return list(self._files)
+
+    def show_file(self, path: Path) -> bool:
+        """Show ``path`` from the file list, keeping the view; False when it is not in the list."""
+        try:
+            index = self._files.index(Path(path))
+        except ValueError:
+            return False
+        self.go_to(index, keep_view=True, direction=1 if index >= self._index else -1)
+        return True
 
     def step(self, delta: int) -> None:
         count = len(self._files)
@@ -778,6 +791,7 @@ class MainWindow(QMainWindow):
             files = sorted(files + [target], key=natural_key)  # opened explicitly, unusual name
         known = set(self._files)
         added = [p for p in files if p not in known]
+        notify = initial_open or not self._folder_ready or files != self._files
         self._files = files
         was_ready = self._folder_ready
         self._folder_ready = True
@@ -787,7 +801,7 @@ class MainWindow(QMainWindow):
             self._initial_follow_names = None
         if not files:
             self._show_empty_folder(folder)
-            if initial_open or not was_ready:
+            if notify:
                 self.folderReady.emit()
             return
         if target in files:
@@ -808,7 +822,7 @@ class MainWindow(QMainWindow):
             self.canvas.show_toast(f"新增 {len(added)} 个文件，共 {len(files)} 个")
         self._update_controls()
         self._schedule_read_ahead()
-        if initial_open or not was_ready:
+        if notify:
             self.folderReady.emit()
 
     def _remember_initial_follow_names(self) -> None:
