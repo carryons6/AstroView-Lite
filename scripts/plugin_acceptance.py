@@ -5,7 +5,9 @@
 1. Creates a temporary portable deployment from the supplied executable and its
    _internal runtime. Installs the entire separate plugin ZIP in that
    deployment and starts a normal instance; it claims the single-instance name.
-2. A normal launch with --new-window loads all plugins in the release bundle.
+2. A normal launch with --new-window loads every plugin in the bundle. The
+   bundle must contain the six core plugins; optional ones (hud_manager, 0.3.1+)
+   add their own actions and checks, so 0.3.0 and 0.3.1 bundles both pass.
 3. With the normal instance running, --safe-mode opens its own window, shows the
    image and loads no plugin.
 4. A plain second launch still hands its file to the running instance.
@@ -35,7 +37,12 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXE = ROOT / "artifacts" / "dist" / "AstroViewLite" / "AstroViewLite.exe"
 sys.path.insert(0, str(ROOT / "src"))
 from astroview_lite.plugin_import import install_package
-from astroview_lite.plugins import validate_install_manifest
+from astroview_lite.plugins import discover, validate_install_manifest
+
+CORE_PLUGINS = {"png_export", "sep_base", "sep_centroid", "sep_hud", "moving_target", "observatory_sites"}
+CORE_ACTIONS = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…",
+                "标记移动目标", "移动目标面板…", "移动目标 HUD"}
+OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"}}
 
 
 def run(exe: Path, args: list[str], env: dict, timeout: float = 90) -> tuple[int, float]:
@@ -48,8 +55,11 @@ def read(report: Path) -> dict | None:
     return json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
 
 
-def verify_hud(exe, folder, env, evidence):
-    """Drive the released plugins through Qt; compare their measurements to the checkout."""
+def verify_hud(exe, folder, env, evidence, hud_manager=False):
+    """Drive the released plugins through Qt; compare their measurements to the checkout.
+
+    With ``hud_manager`` the bundle ships it, so the probe must also have checked it.
+    """
     import sep
     from astropy.wcs import WCS
 
@@ -64,7 +74,7 @@ def verify_hud(exe, folder, env, evidence):
     driver = folder / "acceptance-drivers" / "hud_acceptance"
     driver.mkdir(parents=True)
     (driver / "plugin.json").write_text(json.dumps(dict(id="hud_acceptance", api_version=1,
-        module="hud_input", requires=["sep_hud"])), encoding="utf-8")
+        module="hud_input", requires=["sep_hud", "moving_target"])), encoding="utf-8")
     shutil.copyfile(Path(__file__).with_name("hud_input_probe.py"), driver / "hud_input.py")
     evidence.mkdir(parents=True, exist_ok=True)
     report_file = folder / "hud-report.json"
@@ -74,6 +84,8 @@ def verify_hud(exe, folder, env, evidence):
     record = read(report_file) or {}
     if code != 0 or not record.get("ok"):
         return {"ok": False, "exit": code, "probe": record}
+    if hud_manager and not record.get("hudManager"):
+        return {"ok": False, "exit": code, "probe": record, "error": "hud_manager is bundled but was not checked"}
     path = ROOT / "plugin-examples/sep_centroid/sep_centroid.py"
     spec = importlib.util.spec_from_file_location("hud_source_reference", path)
     core = importlib.util.module_from_spec(spec)
@@ -118,6 +130,8 @@ def main() -> int:
         shutil.copy2(original_exe, exe)
         shutil.copytree(source / "_internal", app_dir / "_internal")
         install_package(plugins_zip, app_dir / "plugins", validate_install_manifest, {})
+        bundled = {info.id for info in discover([app_dir / "plugins"])}
+        result["bundledPlugins"] = sorted(bundled)
         name = f"AstroViewLiteAcceptance-{uuid.uuid4().hex}"
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", ASTROVIEW_LITE_INSTANCE=name,
                    TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder))
@@ -142,12 +156,10 @@ def main() -> int:
             report = folder / "normal.json"
             code, seconds = run(exe, ["--new-window", "--report-shown", str(report), str(image)], env)
             shown = read(report) or {}
-            expected_plugins = {"png_export", "sep_base", "sep_centroid", "sep_hud", "moving_target",
-                                "observatory_sites"}
-            expected_actions = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…",
-                                "标记移动目标", "移动目标面板…"}
+            expected_actions = CORE_ACTIONS.union(*(OPTIONAL_ACTIONS.get(p, set()) for p in bundled))
             result["normalLoadsPlugin"] = (code == 0 and shown.get("ok") is True
-                                           and set(shown.get("plugins", [])) == expected_plugins
+                                           and CORE_PLUGINS <= bundled
+                                           and set(shown.get("plugins", [])) == bundled
                                            and Path(shown.get("path") or "") == image
                                            and expected_actions.issubset(shown.get("pluginActions", [])))
             result["normal"] = {"exit": code, "seconds": round(seconds, 2), "report": shown}
@@ -166,7 +178,8 @@ def main() -> int:
             code, seconds = run(exe, ["--report-shown", str(report), str(image)], env, timeout=30)
             result["secondLaunchForwarded"] = code == 0 and not report.exists() and primary.poll() is None
             result["forwarded"] = {"exit": code, "seconds": round(seconds, 2), "reportWritten": report.exists()}
-            result["hudMeasurement"] = verify_hud(exe, folder, env, (args.evidence or (folder/"screens")).resolve())
+            result["hudMeasurement"] = verify_hud(exe, folder, env, (args.evidence or (folder/"screens")).resolve(),
+                                                  hud_manager="hud_manager" in bundled)
         finally:
             if primary is not None and primary.poll() is None:
                 primary.terminate()

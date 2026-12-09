@@ -1,9 +1,13 @@
 {
   "id": "moving_target",
   "name": "移动目标",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "api_version": 1,
   "module": "moving_target",
   "requires": ["sep_centroid"],
-  "description": "在序列的几帧中按 M 标出移动目标，按曝光中点时刻拟合直线（匀速或变速，默认自动选择，抗差剔除离群位置）或曲线轨迹，预测其他帧中的位置，可在预测处自动检测并加入拟合。按 Shift+M 打开面板。"
+  "hud": {
+    "label": "移动目标 HUD",
+    "action": "hud"
+  },
+  "description": "按 M 标记移动目标并同步 SEP 测量结果。按 Shift+M 打开面板，可开启“SEP 测量加入轨迹”，用 Q 单击取点。按曝光中点拟合、预测轨迹，支持自动检测和抗差拟合。"
 }

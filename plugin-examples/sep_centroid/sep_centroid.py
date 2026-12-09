@@ -320,17 +320,41 @@ def refine(sep, data: np.ndarray, x: float, y: float, params=None, *, r50=None, 
                    elapsed_ms=(perf_counter() - start) * 1000)
 
 
+class _Listeners:
+    def __init__(self):
+        self._callbacks = {}
+
+    def subscribe(self, callback):
+        if not callable(callback):
+            raise TypeError("订阅者须为可调用对象")
+        key = object()
+        self._callbacks[key] = callback
+
+        def unsubscribe():
+            self._callbacks.pop(key, None)
+        return unsubscribe
+
+    def emit(self, *args):
+        for callback in tuple(self._callbacks.values()):
+            try:
+                callback(*args)
+            except Exception:
+                LOG.exception("质心测量订阅回调失败")
+
+
 class CentroidService:
     def __init__(self, context):
         self._context = context
         self._sep = context.service("sep")
         self._overlay = context.overlay()
         self._params = self._read_settings()
-        self._listeners = {}
+        self._changes = _Listeners()
+        self._picks = _Listeners()
         self._frame_key = None
         self._last = None
+        self._draw_last = False  # Q owns a SEP circle; a moving-target mark owns its own overlay.
         self._marks = []  # successful circles on the frame shown, in click order
-        # (marks, last) of the other frames measured in this session: the viewer
+        # (marks, last, draw_last) of the other frames measured in this session: the viewer
         # keeps each frame's circles, so switching back restores the result too.
         self._frames = {}
         # Host API 1 in 0.1.0 has no frame-change hook. The viewer's window has
@@ -382,28 +406,22 @@ class CentroidService:
         if updated != self._params:
             self._save(updated)
             self._params = updated
-            self._notify("params")
+            self._changes.emit("params")
         return self.params()
 
     def reset(self):
         return self.set_params(DEFAULTS)
 
     def subscribe(self, callback):
-        if not callable(callback):
-            raise TypeError("订阅者须为可调用对象")
-        key = object()
-        self._listeners[key] = callback
+        return self._changes.subscribe(callback)
 
-        def unsubscribe():
-            self._listeners.pop(key, None)
-        return unsubscribe
+    def subscribe_picks(self, callback):
+        """Call callback(frame, None) on the Q action and callback(frame, measurement) on its click.
 
-    def _notify(self, event):
-        for callback in tuple(self._listeners.values()):
-            try:
-                callback(event)
-            except Exception:
-                LOG.exception("质心测量订阅回调失败")
+        Frame restores, parameter edits and measurements requested by other plugins do not emit picks.
+        Returns an unsubscribe function (1.5.0).
+        """
+        return self._picks.subscribe(callback)
 
     def clear(self):
         """Remove the circles and the result of the frame shown; other frames keep theirs."""
@@ -411,7 +429,8 @@ class CentroidService:
         self._overlay.clear()
         self._marks = []
         self._last = None
-        self._notify("cleared")
+        self._draw_last = False
+        self._changes.emit("cleared")
 
     def _sync_frame(self):
         frame = self._context.frame()
@@ -419,13 +438,13 @@ class CentroidService:
         if key != self._frame_key:
             had_result = self._last is not None
             if self._frame_key is not None and (self._marks or self._last is not None):
-                self._frames[self._frame_key] = (self._marks, self._last)
+                self._frames[self._frame_key] = (self._marks, self._last, self._draw_last)
             self._frame_key = key
-            self._marks, self._last = self._frames.pop(key, ([], None))
+            self._marks, self._last, self._draw_last = self._frames.pop(key, ([], None, False))
             if self._last is not None:
-                self._notify("result")
+                self._changes.emit("result")
             elif had_result:
-                self._notify("cleared")
+                self._changes.emit("cleared")
         return frame
 
     def last(self):
@@ -451,25 +470,34 @@ class CentroidService:
         """:func:`refine` (winpos from a known position) with the current parameters; draws nothing (1.4.0)."""
         return refine(self._sep, np.asarray(data), x, y, self._params, r50=r50, max_offset=max_offset, wcs=wcs)
 
-    def _run(self, frame, x, y, *, replace_last=False):
-        result = measure(self._sep, frame.data, x, y, self._params, wcs=frame.wcs)
-        if replace_last and self._last.ok:
+    def measure_current(self, x, y):
+        """Measure on the displayed frame and update its HUD result; the caller draws its own mark (1.5.0)."""
+        frame = self._sync_frame()
+        if frame is None or frame.data is None:
+            return None
+        return self._run(frame, x, y, draw=False)
+
+    def _run(self, frame, x, y, *, draw=True, replace_last=False):
+        result = self.measure_at(frame.data, x, y, wcs=frame.wcs)
+        if replace_last and self._draw_last and self._last.ok:
             self._marks.pop()
             self._overlay.clear()
             for circle in self._marks:
                 self._overlay.add_circle(*circle, COLOR, LINE_WIDTH)
-        if result.ok:
+        if draw and result.ok:
             circle = (result.x, result.y, result.radius())
             self._marks.append(circle)
             self._overlay.add_circle(*circle, COLOR, LINE_WIDTH)
         self._last = result
-        self._notify("result")
+        self._draw_last = draw
+        self._changes.emit("result")
         return result
 
     def pick(self, x, y):
         frame = self._sync_frame()
         if frame is not None and frame.data is not None:
             result = self._run(frame, x, y)
+            self._picks.emit(frame, result)
             if not result.ok:
                 self._context.toast("此处未找到目标")
 
@@ -477,7 +505,7 @@ class CentroidService:
         frame = self._sync_frame()
         if self._last is None or frame is None or frame.data is None:
             return None
-        return self._run(frame, *self._last.click, replace_last=True)
+        return self._run(frame, *self._last.click, draw=self._draw_last, replace_last=True)
 
 
 def register(context):
@@ -485,12 +513,14 @@ def register(context):
     context.provide("sep_centroid", api)
 
     def start():
-        if context.is_picking():
-            context.cancel_pick()
-            return
         frame = context.frame()
         if frame is None or not frame.is_fits or frame.data is None:
+            context.cancel_pick()
             context.toast("质心测量只适用于 FITS 图像")
+            return
+        api._picks.emit(frame, None)
+        if context.is_picking():
+            context.cancel_pick()
             return
         key = measure_action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
         cancel = f"再按 {key} 或 Esc 取消" if key else "按 Esc 取消"

@@ -616,8 +616,25 @@ class SepHudRealIntegrationTests(unittest.TestCase):
 
         # Press Q and click on the synthetic star.
         measure_act = next(a for a in self.window.plugin_actions if a.text() == "测量质心")
+        hud_act = next(a for a in self.window.plugin_actions if a.text() == "SEP HUD")
+        self.assertIsNone(self.window.canvas.hud("sep_hud"))
         measure_act.trigger()
         self.assertTrue(self.window.canvas.is_picking())
+        self.assertIsNotNone(self.window.canvas.hud("sep_hud"))  # before the click
+        self.assertTrue(hud_act.isChecked())
+        measure_act.trigger()  # cancel an armed pick; the visible HUD stays open
+        self.assertFalse(self.window.canvas.is_picking())
+        self.assertTrue(hud_act.isChecked())
+        hud_act.trigger()
+        self.assertIsNone(self.window.canvas.hud("sep_hud"))
+        if "hud_manager" in self.host.loaded():
+            manager = self.host.service("hud_manager")
+            manager.set_visible("sep_hud", True)
+            manager.set_collapsed(True, quiet=True)
+            self.assertIsNone(self.window.canvas.hud("sep_hud"))
+        measure_act.trigger()
+        self.assertTrue(hud_act.isChecked())
+        self.assertIsNotNone(self.window.canvas.hud("sep_hud"))
         star_canvas = QPointF(64.3 + 0.5, 128 - 50.7 - 0.5)
         self.window.canvas.picked.emit(star_canvas)
         self.app.processEvents()
@@ -628,10 +645,6 @@ class SepHudRealIntegrationTests(unittest.TestCase):
         self.assertTrue(first.ok)
         self.assertEqual(self.host.overlay_count(self.host.get("sep_centroid")), 1)
 
-        # Press W to open HUD and confirm displayed X/Y match the service result.
-        hud_act = next(a for a in self.window.plugin_actions if a.text() == "SEP HUD")
-        hud_act.trigger()
-        self.app.processEvents()
         # Check HUD rows exposed on canvas/host match first.x+1 and first.y+1.
         hud = self.window.canvas.hud("sep_hud")
         self.assertIsNotNone(hud)

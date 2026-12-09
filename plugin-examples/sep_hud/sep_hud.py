@@ -581,7 +581,7 @@ class SepHudController:
         self.hud = hud
         self.dialog: SepParamsDialog | None = None
         self._specs = list(api.specs())
-        self._unsubscribe: Callable[[], None] | None = None
+        self._unsubscribes: list[Callable[[], None]] = []
 
         hud.set_title(HUD_TITLE)
         hud.on_click(self.open_params)
@@ -601,12 +601,14 @@ class SepHudController:
             tip="打开 SEP 质心测量参数面板",
         )
 
-        self._unsubscribe = api.subscribe(self._on_service_event)
+        self._unsubscribes.append(api.subscribe(self._on_service_event))
+        if callable(getattr(api, "subscribe_picks", None)):
+            self._unsubscribes.append(api.subscribe_picks(self._on_pick))
         context.on_frame_changed(self.refresh_hud)
 
         parent = context.dialog_parent()
         if parent is not None and hasattr(parent, "destroyed"):
-            parent.destroyed.connect(self.cleanup)
+            parent.destroyed.connect(lambda *_: self.cleanup(close_dialog=False))
 
         self.refresh_hud()
 
@@ -623,6 +625,15 @@ class SepHudController:
         if event == "params" and self.dialog is not None and self.dialog.isVisible():
             self.dialog.sync_from_params(self.api.params())
         self.refresh_hud()
+
+    def _on_pick(self, _frame, result) -> None:
+        if result is not None:
+            return
+        if not self.hud.is_visible():
+            self.toggle_action.trigger()
+        collapsed = getattr(self.context, "huds_collapsed", None)
+        if callable(collapsed) and collapsed():
+            self.context.set_huds_collapsed(False)
 
     def toggle_hud(self) -> None:
         visible = not self.hud.is_visible()
@@ -641,16 +652,16 @@ class SepHudController:
         self.dialog.raise_()
         self.dialog.activateWindow()
 
-    def cleanup(self) -> None:
-        if self._unsubscribe is not None:
-            unsub, self._unsubscribe = self._unsubscribe, None
+    def cleanup(self, *, close_dialog=True) -> None:
+        for unsub in self._unsubscribes:
             try:
                 unsub()
             except Exception:
                 pass
-        if self.dialog is not None:
+        self._unsubscribes.clear()
+        if close_dialog and self.dialog is not None:
             self.dialog.close()
-            self.dialog = None
+        self.dialog = None
 
 
 def register(context) -> SepHudController:

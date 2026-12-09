@@ -1034,7 +1034,7 @@ class MainWindow(QMainWindow):
             if self.act_plugins.isEnabled()
             else ("插件管理", "已禁用（安全模式）")
         )
-        plugin_rows = [plugin_entry] + rows(*self.plugin_actions)
+        plugin_rows = [plugin_entry] + rows(*(a for a in self.plugin_actions if a.menu() is None))
 
         return [
             ("浏览", rows(self.act_open, self.act_open_dir, self.act_prev, self.act_next,
@@ -1111,7 +1111,8 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.act_plugins)
         for action in self.plugin_actions:
-            menu.addAction(action)
+            if not action.property("contextMenuHidden"):
+                menu.addAction(action)
         menu.addSeparator()
         menu.addAction(self.act_header)
         menu.addAction(self.act_follow)
