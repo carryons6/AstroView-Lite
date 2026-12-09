@@ -29,7 +29,7 @@ from typing import Callable
 import warnings
 
 import numpy as np
-from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGroupBox,
@@ -935,6 +935,7 @@ class MovingTargetTracker:
         self.dismissed: set[Path] = set()  # files whose target the user removed: not detected again
         self.headers = HeaderCache()
         self.solution: Solution | None = None
+        self._fit_paths: tuple[Path, ...] = ()
         self.preview: Search | None = None  # winpos re-detection on the frame shown, when not fitted
         self.panel: TrackPanel | None = None
         self.hud = context.hud()
@@ -949,6 +950,8 @@ class MovingTargetTracker:
         self.hud_action.setCheckable(True)
         self.hud_action.setChecked(self.settings["hud"])
         context.on_frame_changed(self._frame_changed)
+        if callable(getattr(context, "on_files_changed", None)):
+            context.on_files_changed(self._files_changed)
         self.refresh()
 
     # ------------------------------------------------------------ settings
@@ -992,7 +995,8 @@ class MovingTargetTracker:
         return self.headers.wcs(path, self._hdu_of(path))
 
     def _solve(self) -> Solution:
-        return solve(self.positions, self.context.files().paths, self.frame_time, self.settings)
+        self._fit_paths = self.context.files().paths
+        return solve(self.positions, self._fit_paths, self.frame_time, self.settings)
 
     def search_radius(self, prediction: Prediction) -> float:
         return search_radius(prediction, self.settings["radius"])
@@ -1122,6 +1126,10 @@ class MovingTargetTracker:
         self.solution = self._solve()
         self._detect_here()
         self.refresh()
+
+    def _files_changed(self) -> None:
+        if self.context.files().paths != self._fit_paths:
+            self.refresh()
 
     def track_all(self) -> tuple[int, int]:
         """Detect the target on every file without one, nearest in time to the positions first."""
@@ -1535,6 +1543,11 @@ class TrackPanel(QDialog):
         super().__init__(parent)
         self.tracker = tracker
         self._syncing = False
+        # Earlier 0.3.0 portable builds expose files() but have no file-list notification.
+        self._file_timer = None
+        if not callable(getattr(tracker.context, "on_files_changed", None)):
+            self._file_timer = QTimer(self, interval=500)
+            self._file_timer.timeout.connect(tracker._files_changed)
         self.setWindowTitle(TITLE)
         self.setModal(False)
         self.resize(640, 600)
@@ -1734,13 +1747,17 @@ class TrackPanel(QDialog):
         model = self.table_model
         frame = self.tracker.context.frame()
         current = frame.path if frame is not None else None
-        previous = model.current
+        follow_current = current != model.current
         paths, listed = self.tracker.table_paths()
         changed = model.paths != paths
+        if changed and not follow_current and current in model.paths:
+            index = model.index(model.paths.index(current), 0)
+            follow_current = self.table.visualRect(index).intersects(self.table.viewport().rect())
         selected = set(self.selected_paths()) if changed else set()
         scroll = self.table.verticalScrollBar().value()
         model.refresh(paths, listed, current)
         if changed:
+            self.table.doItemsLayout()  # apply the new scroll range before restoring the visible row
             self.table.verticalScrollBar().setValue(scroll)
         if selected:
             selection = self.table.selectionModel()
@@ -1748,7 +1765,7 @@ class TrackPanel(QDialog):
                 if path in selected:
                     selection.select(model.index(i, 0),
                                      QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-        if current != previous and current in paths:
+        if follow_current and current in paths:
             self.table.scrollTo(model.index(paths.index(current), 0), QAbstractItemView.ScrollHint.EnsureVisible)
 
     def _double_clicked(self, index: QModelIndex) -> None:
@@ -1771,6 +1788,17 @@ class TrackPanel(QDialog):
         self.tracker.new_track()
 
     # -------------------------------------------------- geometry & focus
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._file_timer is not None:
+            self.tracker._files_changed()
+            self._file_timer.start()
+
+    def hideEvent(self, event) -> None:
+        if self._file_timer is not None:
+            self._file_timer.stop()
+        super().hideEvent(event)
+
     def _restore_position(self) -> None:
         raw = self.tracker.context.setting(PANEL_POS_KEY)
         try:

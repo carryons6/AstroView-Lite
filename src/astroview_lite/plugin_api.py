@@ -20,7 +20,7 @@ Threads: everything here runs on the GUI thread, including action callbacks.
 
 Experimental extensions of API 1. AstroView Lite 0.2.0: :class:`Hud`,
 :meth:`PluginContext.hud` and :meth:`PluginContext.on_frame_changed`.
-AstroView Lite 0.3.0: :meth:`PluginContext.files`,
+AstroView Lite 0.3.0: :meth:`PluginContext.files`, :meth:`PluginContext.on_files_changed`,
 :meth:`PluginContext.show_file`, :meth:`Overlay.add_cross`,
 :meth:`Overlay.add_line` and dashed circles. The plugin API version stays 1;
 a plugin that needs them checks ``hasattr(context, "files")`` (or
@@ -323,6 +323,14 @@ class PluginContext:
     def files(self) -> FileSequence:
         """The files the viewer steps through, and which one is shown (see :class:`FileSequence`)."""
         return self._host.file_sequence()
+
+    def on_files_changed(self, callback: Callable[[], None]) -> None:
+        """Call back when a file list is ready or a folder rescan changes its paths or order.
+
+        A single file can appear before its directory scan finishes. Use :meth:`files`
+        in the callback for the updated sequence, even if the frame on screen stayed the same.
+        """
+        self._host.on_files_changed(self._info, callback)
 
     def show_file(self, path: Path | str) -> bool:
         """Show ``path``, a file of :meth:`files`, as ←/→ would; False when it is not in the list.

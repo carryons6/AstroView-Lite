@@ -1,7 +1,7 @@
 {
   "id": "moving_target",
   "name": "移动目标",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "api_version": 1,
   "module": "moving_target",
   "requires": ["sep_centroid"],

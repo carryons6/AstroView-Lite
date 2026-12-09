@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -12,7 +13,8 @@ from astropy.io import fits
 from astropy.wcs import WCS
 import numpy as np
 
-from helpers import application, wait_for
+from helpers import application, wait_for, wait_until
+from astroview_lite.loader import list_images
 from astroview_lite.plugins import PluginHost
 from astroview_lite.window import MainWindow
 
@@ -739,6 +741,66 @@ class TrackerTests(unittest.TestCase):
             self.assertNotIn(frames[len(frames) // 2], [call.args[0] for call in reads.call_args_list])
             self.assertLess(reads.call_count, len(frames) // 2)
         self.assertEqual(len(self.tracker.csv_text().splitlines()), len(frames) + 1)
+
+    def test_open_single_file_updates_panel_when_scan_finishes_later(self):
+        old = write_sequence(self.dir / "old", count=3)
+        self.open(self.dir / "old")
+        self.mark_near(old, next(iter(old)))
+        self.tracker.update_settings({"time_mode": "index"})
+        self.tracker.open_panel()
+        panel = self.tracker.panel
+        panel.table.setFixedHeight(100)  # row 9 must scroll into view when the twelve files arrive
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            panel.new_button.click()
+
+        frames = tuple(write_sequence(self.dir / "new", count=12))
+        target = frames[8]
+        release = threading.Event()
+
+        def delayed_scan(folder):
+            release.wait(timeout=5)
+            return list_images(folder)
+
+        with mock.patch("astroview_lite.window.list_images", delayed_scan):
+            try:
+                self.window.open_paths([target])
+                self.assertTrue(wait_until(lambda: self.window.frame and self.window.frame.path == target))
+                model = panel.table.model()
+                self.assertEqual(model.paths, (target,))
+                panel.table.selectRow(0)
+                frame = self.window.frame
+            finally:
+                release.set()
+            self.assertTrue(wait_until(lambda: self.window.file_list() == list(frames)))
+
+        self.assertIs(self.window.frame, frame)
+        self.assertEqual(model.paths, frames)
+        self.assertEqual(panel.selected_paths(), [target])
+        self.assertTrue(model.index(8, 0).data(Qt.ItemDataRole.FontRole).bold())
+        self.assertTrue(panel.table.visualRect(model.index(8, 0)).intersects(panel.table.viewport().rect()))
+        self.assertEqual(self.tracker.solution.time_of(target), 8)
+        self.assertFalse(self.tracker.positions)
+        panel.table.doubleClicked.emit(model.index(11, 1))
+        self.assertTrue(wait_until(lambda: self.window.frame.path == frames[-1]))
+
+    def test_panel_tracks_file_addition_and_removal_without_stepping(self):
+        folder = self.dir / "seq"
+        frames = list(write_sequence(folder, count=3))
+        self.open(folder)
+        self.tracker.open_panel()
+        model = self.tracker.panel.table.model()
+        current = self.window.frame
+        added = folder / "frame_00.fits"
+        added.write_bytes(frames[0].read_bytes())
+        self.assertTrue(wait_until(lambda: added in self.window.file_list()))
+        self.assertEqual(model.paths, (added, *frames))
+        added.unlink()
+        self.assertTrue(wait_until(lambda: added not in self.window.file_list()))
+        self.assertEqual(model.paths, tuple(frames))
+        self.assertIs(self.window.frame, current)
+        with mock.patch.object(self.tracker, "refresh") as refresh:
+            self.window._refresh_folder(announce=False)
+            refresh.assert_not_called()
 
     def test_named_keyword_and_csv(self):
         truth = write_sequence(self.dir / "seq", count=4)

@@ -336,9 +336,11 @@ class PluginHost(QObject):
         self._overlay_frame: tuple | None = _frame_identity(window.frame)  # the frame whose shapes are shown
         self._huds: dict[str, HudState] = {}
         self._frame_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
+        self._files_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
         self._shown_frame: tuple | None = _frame_identity(window.frame)
         self._started = False  # the first default load finishes pending uninstalls
         window.frameChanged.connect(self._on_frame_changed)
+        window.folderReady.connect(self._on_files_changed)
         window.canvas.picked.connect(self._on_picked)
         window.canvas.pickCancelled.connect(self._on_pick_cancelled)
         window.canvas.hudClicked.connect(self._on_hud_clicked)
@@ -702,6 +704,9 @@ class PluginHost(QObject):
     def on_frame_changed(self, info: PluginInfo, callback: Callable[[], None]) -> None:
         self._frame_callbacks.append((info, callback))
 
+    def on_files_changed(self, info: PluginInfo, callback: Callable[[], None]) -> None:
+        self._files_callbacks.append((info, callback))
+
     def _show_hud(self, info: PluginInfo) -> None:
         """Put the plugin's panel on the canvas, or take it off when hidden or the plugin is not running."""
         state = self._huds.get(info.id)
@@ -816,6 +821,11 @@ class PluginHost(QObject):
         self._huds.pop(info.id, None)
         self.window.canvas.set_hud(info.id, None)
         self._frame_callbacks = [(owner, cb) for owner, cb in self._frame_callbacks if owner is not info]
+        self._files_callbacks = [(owner, cb) for owner, cb in self._files_callbacks if owner is not info]
+
+    def _on_files_changed(self) -> None:
+        for info, callback in list(self._files_callbacks):
+            self._call(info, callback)
 
     def _on_frame_changed(self) -> None:
         identity = _frame_identity(self.window.frame)

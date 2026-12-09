@@ -934,6 +934,7 @@ class HudTests(unittest.TestCase):
                 context.hud().set_rows([("b", "2")])
                 context.hud().set_visible(True)
                 context.on_frame_changed(lambda: None)
+                context.on_files_changed(lambda: None)
                 raise RuntimeError("注册失败")
         """)
         with self.assertLogs(LOGGER, "ERROR"):
@@ -942,6 +943,7 @@ class HudTests(unittest.TestCase):
         self.assertIsNone(self.canvas.hud("hudfail"))
         self.assertIsNone(self.host.hud_state("hudfail"))
         self.assertFalse(any(info.id == "hudfail" for info, _cb in self.host._frame_callbacks))
+        self.assertFalse(any(info.id == "hudfail" for info, _cb in self.host._files_callbacks))
         bad = self.host.get("hudbad")
         with self.assertLogs(LOGGER, "ERROR"):
             self.change(lambda: self.window.open_paths([self.fits_file("a.fits", np.ones((30, 40)))]))

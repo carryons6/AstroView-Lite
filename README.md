@@ -108,7 +108,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
 
 - `moving_target`（移动目标，需要 `sep_centroid` 1.4.0 及主程序 0.3.0 或更新）：在 ←/→ 翻看的文件序列中逐帧标出移动目标，按轨迹模型预测它在其他帧中的位置。只适用于 FITS 图像。
   - **标记**　按 `M` 后单击目标，用 SEP 窗口质心定位（参数与 SEP 质心共用）；找不到源时按单击位置记录，标为“手动”。每个文件记一个位置，再标一次即替换。
-  - **面板**　按 `Shift+M` 或单击 HUD 打开。面板显示已选位置数和所选模型最少需要的数量，不足时不给预测。坐标可选像素（要求各帧已对齐）或天球（按各帧自己的 WCS 换算，适合指向有变化的序列，参与拟合的帧须有天球 WCS）。
+  - **面板**　按 `Shift+M` 或单击 HUD 打开。打开单张 FITS 时，目录扫描完成后帧表会自动补齐。面板显示已选位置数和所选模型最少需要的数量，不足时不给预测。坐标可选像素（要求各帧已对齐）或天球（按各帧自己的 WCS 换算，适合指向有变化的序列，参与拟合的帧须有天球 WCS）。
   - **轨迹模型**　目标一般沿直线运动，默认的“自动”只在直线模型之间选择：
     - 自动（默认，至少 2 个位置）：按直线匀速拟合；位置不少于 4 个且 BIC 以很强的证据（差值超过 10）支持加速度时，改用直线变速。HUD 和面板显示当前选中的是哪一个。
     - 直线匀速（至少 2 个）：x、y 都随时间线性变化。
@@ -131,7 +131,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
 
 插件的快捷键可以在右键菜单“插件快捷键…”中更改或清除，下次启动仍然有效。
 
-插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。0.3.0 新增文件列表与跳帧（`files()`、`show_file()`）以及十字、折线和虚线圆叠加。便携版中插件可以使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块，其他库须由插件自带，编译模块须与程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。插件可在 `plugin.json` 的 `requires` 中列出它依赖的插件，依赖缺失或加载失败时它也不加载。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
+插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。0.3.0 新增文件列表与跳帧（`files()`、`show_file()`）以及十字、折线和虚线圆叠加。支持 `on_files_changed()` 的主程序还会通知插件文件列表已就绪或已变更。便携版中插件可以使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块，其他库须由插件自带，编译模块须与程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。插件可在 `plugin.json` 的 `requires` 中列出它依赖的插件，依赖缺失或加载失败时它也不加载。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
 
 使用站址服务的插件在 `plugin.json` 中加入 `"requires": ["observatory_sites"]`，并在 `register(context)` 中查询。
 
