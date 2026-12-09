@@ -34,8 +34,8 @@ import uuid
 from PySide6.QtCore import QLockFile, QObject, QPointF, QSettings, QStandardPaths, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence
 
-from .canvas import HudPanel, OverlayCircle
-from .plugin_api import API_VERSION, DisplaySnapshot, FrameView, PluginContext
+from .canvas import HudPanel, OverlayCircle, OverlayCross, OverlayLine, OverlayShape
+from .plugin_api import API_VERSION, DisplaySnapshot, FileSequence, FrameView, PluginContext
 from .plugin_import import PluginImportError, install_package
 
 MANIFEST = "plugin.json"
@@ -332,7 +332,7 @@ class PluginHost(QObject):
         self.save_dialog: Callable[[str, str, str], str] = self._file_dialog
         self._pick: tuple[PluginInfo, Callable[[float, float], None]] | None = None
         # Shapes per frame (path, HDU, plane, size), then per plugin; kept for the whole session.
-        self._overlays: dict[tuple, dict[str, list[OverlayCircle]]] = {}
+        self._overlays: dict[tuple, dict[str, list[OverlayShape]]] = {}
         self._overlay_frame: tuple | None = _frame_identity(window.frame)  # the frame whose shapes are shown
         self._huds: dict[str, HudState] = {}
         self._frame_callbacks: list[tuple[PluginInfo, Callable[[], None]]] = []
@@ -571,6 +571,15 @@ class PluginHost(QObject):
                          data=data, hdu=frame.hdu_index if frame.is_fits else None, plane=frame.plane,
                          unit=frame.unit, wcs=frame.wcs)
 
+    def file_sequence(self) -> FileSequence:
+        paths = tuple(self.window.file_list())
+        frame = self.window.frame
+        index = paths.index(frame.path) if frame is not None and frame.path in paths else -1
+        return FileSequence(paths, index)
+
+    def show_file(self, path: Path) -> bool:
+        return self.window.show_file(path)
+
     def ask_save_path(self, caption: str, suggested: Path, file_filter: str) -> Path | None:
         chosen = self.save_dialog(caption, str(suggested), file_filter)
         return Path(chosen) if chosen else None
@@ -615,14 +624,33 @@ class PluginHost(QObject):
 
     # ----------------------------------------------------------- overlays
     def overlay_add_circle(self, info: PluginInfo, x: float, y: float, radius: float,
-                           color: QColor, width: float) -> None:
+                           color: QColor, width: float, *, dashed: bool = False) -> None:
+        frame = self._overlay_target()
+        u, v = to_canvas(frame, x, y)
+        self._add_shape(info, OverlayCircle(u, v, float(radius), QColor(color), float(width), bool(dashed)))
+
+    def overlay_add_cross(self, info: PluginInfo, x: float, y: float, size: float,
+                          color: QColor, width: float) -> None:
+        frame = self._overlay_target()
+        u, v = to_canvas(frame, x, y)
+        self._add_shape(info, OverlayCross(u, v, float(size), QColor(color), float(width)))
+
+    def overlay_add_line(self, info: PluginInfo, points: tuple[tuple[float, float], ...],
+                         color: QColor, width: float, *, dashed: bool = False) -> None:
+        frame = self._overlay_target()
+        canvas_points = tuple(to_canvas(frame, x, y) for x, y in points)
+        self._add_shape(info, OverlayLine(canvas_points, QColor(color), float(width), bool(dashed)))
+
+    def _overlay_target(self):
         frame = self.window.frame
         if frame is None:
             raise RuntimeError("没有显示中的图像")
         self._show_overlays(_frame_identity(frame))
-        u, v = to_canvas(frame, x, y)
+        return frame
+
+    def _add_shape(self, info: PluginInfo, shape: OverlayShape) -> None:
         shapes = self._overlays.setdefault(self._overlay_frame, {}).setdefault(info.id, [])
-        shapes.append(OverlayCircle(u, v, float(radius), QColor(color), float(width)))
+        shapes.append(shape)
         self.window.canvas.set_overlay(info.id, shapes)
 
     def overlay_clear(self, info: PluginInfo) -> None:

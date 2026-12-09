@@ -457,6 +457,63 @@ class ImageAccessTests(unittest.TestCase):
     def test_overlay_needs_an_image(self):
         with self.assertRaises(RuntimeError):
             self.probe.ctx.overlay().add_circle(1, 1, 1)
+        with self.assertRaises(RuntimeError):
+            self.probe.ctx.overlay().add_cross(1, 1)
+        with self.assertRaises(RuntimeError):
+            self.probe.ctx.overlay().add_line([(0, 0), (1, 1)])
+
+    def test_crosses_lines_and_dashed_circles(self):
+        from astroview_lite.canvas import OverlayCircle, OverlayCross, OverlayLine
+        self.open_fits(np.zeros((30, 40), np.float32))
+        overlay = self.probe.ctx.overlay()
+        overlay.add_circle(10, 5, 4, "#ff0000", 1.5, dashed=True)
+        overlay.add_cross(3, 4, 6, "#00ff00", 2)
+        overlay.add_line([(0, 0), (39, 29), (20, 10)], dashed=True)
+        circle, cross, line = self.canvas.overlay("probe")
+        self.assertEqual(circle, OverlayCircle(10.5, 24.5, 4.0, circle.color, 1.5, True))
+        self.assertEqual(circle.color.name(), "#ff0000")
+        self.assertEqual((type(cross), cross.x, cross.y, cross.size, cross.width), (OverlayCross, 3.5, 25.5, 6.0, 2.0))
+        self.assertIsInstance(line, OverlayLine)
+        self.assertEqual(line.points, ((0.5, 29.5), (39.5, 0.5), (20.5, 19.5)))  # FITS row 0 at the bottom
+        self.assertTrue(line.dashed)
+        self.assertEqual(overlay.count(), 3)
+        image = self.canvas.grab().toImage()  # all three paint
+        centre = self.at(3.5, 25.5)
+        arm = self.at(3.5, 25.5) + QPointF(4, 0)
+        self.assertGreater(image.pixelColor(round(arm.x()), round(arm.y())).green(), 150)
+        self.assertLess(image.pixelColor(round(centre.x()) + 1, round(centre.y()) + 3).green(), 150)
+        with self.assertRaises(ValueError):
+            overlay.add_line([(1, 1)])
+        with self.assertRaises(TypeError):
+            overlay.add_line([(1, 1), (2, 2, 2)])
+        self.assertEqual(overlay.count(), 3)
+        self.open_png()  # shapes stay with their frame, as circles do
+        self.assertEqual(self.canvas.overlay("probe"), [])
+        self.open(self.dir / "img.fits")
+        self.assertEqual(self.canvas.overlay("probe"), [circle, cross, line])
+
+    def test_file_list_and_showing_a_file(self):
+        folder = self.dir / "seq"
+        folder.mkdir()
+        paths = []
+        for i in (10, 2, 1):
+            path = folder / f"f{i}.fits"
+            fits.PrimaryHDU(np.full((4, 5), i, np.float32)).writeto(path)
+            paths.append(path)
+        ctx = self.probe.ctx
+        self.assertEqual((ctx.files().paths, ctx.files().index, ctx.files().current), ((), -1, None))
+        self.open(folder)
+        files = ctx.files()
+        self.assertEqual(files.paths, (folder / "f1.fits", folder / "f2.fits", folder / "f10.fits"))
+        self.assertEqual((files.index, files.current), (0, folder / "f1.fits"))
+        self.assertTrue(ctx.show_file(folder / "f10.fits"))
+        self.assertTrue(wait_for(self.window.frameChanged))
+        self.assertEqual(self.window.frame.path, folder / "f10.fits")
+        self.assertEqual(ctx.files().index, 2)
+        self.assertFalse(ctx.show_file(self.dir / "elsewhere.fits"))
+        self.window.step(-1)  # ←/→ carry on from the file shown
+        self.assertTrue(wait_for(self.window.frameChanged))
+        self.assertEqual(ctx.files().current, folder / "f2.fits")
 
 
 class ShortcutTests(unittest.TestCase):

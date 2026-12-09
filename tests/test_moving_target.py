@@ -1,0 +1,576 @@
+"""The moving_target example plugin: exposure times, trajectory models, and tracking in a window."""
+from datetime import date, datetime, timedelta
+import importlib.util
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from astropy.io import fits
+from astropy.wcs import WCS
+import numpy as np
+
+from helpers import application, wait_for
+from astroview_lite.plugins import PluginHost
+from astroview_lite.window import MainWindow
+
+application()
+from PySide6.QtCore import QEvent, QPointF, QSettings, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from astroview_lite.canvas import OverlayCircle, OverlayCross, OverlayLine  # noqa: E402
+
+try:
+    import sep
+except ImportError:  # the core viewer does not need it
+    sep = None
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "plugin-examples"
+if not (EXAMPLES / "moving_target").exists():
+    raise unittest.SkipTest("Optional plugin examples are not present in this checkout")
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("moving_target_under_test",
+                                                  EXAMPLES / "moving_target" / "moving_target.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # as the plugin host does; dataclasses look the module up
+    spec.loader.exec_module(module)
+    return module
+
+
+mt = _load()
+DAY = 86400.0
+BASE = datetime(2026, 3, 1, 20, 0, 0)
+MJD_BASE = date(2026, 3, 1).toordinal() - date(1858, 11, 17).toordinal()  # MJD of 2026-03-01
+BASE_SECONDS = MJD_BASE * DAY + 20 * 3600  # 2026-03-01T20:00:00 in seconds since MJD 0
+
+
+def star(shape, x, y, sigma=1.5, flux=6000.0, background=100.0, noise=2.0, seed=1):
+    yy, xx = np.mgrid[:shape[0], :shape[1]]
+    image = background + flux / (2 * np.pi * sigma ** 2) * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2))
+    return image + np.random.default_rng(seed).normal(0, noise, shape)
+
+
+def click(widget, point: QPointF) -> None:
+    left = Qt.MouseButton.LeftButton
+    for kind, buttons in ((QEvent.Type.MouseButtonPress, left), (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton)):
+        event = QMouseEvent(kind, QPointF(point), QPointF(widget.mapToGlobal(point.toPoint())), left, buttons,
+                            Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(widget, event)
+
+
+def settings(**changes):
+    return mt.check_settings({**mt.DEFAULTS, **changes})
+
+
+def xy(prediction):
+    return round(prediction.x, 9), round(prediction.y, 9)
+
+
+def position(path, x, y, kind="click", **more):
+    return mt.Position(Path(path), x, y, kind, **more)
+
+
+class TimeTests(unittest.TestCase):
+    """Exposure mid-times from FITS headers."""
+
+    def test_dates(self):
+        self.assertEqual(mt.parse_date("1858-11-17T00:00:00"), (0.0, True))
+        seconds, clock = mt.parse_date("2026-03-01T20:00:00.250")
+        self.assertTrue(clock)
+        self.assertAlmostEqual(seconds, BASE_SECONDS + 0.25, places=6)
+        self.assertEqual(mt.parse_date("2026-03-01 20:00:00.25Z")[0], seconds)
+        self.assertAlmostEqual(mt.parse_date("2026-03-01T20:00:00.1234567")[0], BASE_SECONDS + 0.1234567, places=5)
+        self.assertEqual(mt.parse_date("2026-03-01"), (BASE_SECONDS - 20 * 3600, False))
+        self.assertEqual(mt.parse_date("17/11/58"), (36524 * DAY, False))  # DD/MM/YY, 1958
+        for bad in ("2026-02-30T00:00:00", "2026-03-01T25:00:00", "yesterday", "60369.5"):
+            self.assertIsNone(mt.parse_date(bad), bad)
+        self.assertEqual(mt.parse_clock("01:02:03.5"), 3723.5)
+        self.assertIsNone(mt.parse_clock("1:2:3:4"))
+
+    def test_automatic_keywords_give_mid_exposure(self):
+        start = "2026-03-01T20:00:00"
+        cases = [
+            ({"DATE-OBS": start, "EXPTIME": 60}, 30, "DATE-OBS + EXPTIME/2", True),
+            ({"DATE-OBS": "2026-03-01", "TIME-OBS": "20:00:00", "EXPOSURE": 20.0}, 10, "DATE-OBS+TIME-OBS + EXPOSURE/2", True),
+            ({"DATE-OBS": start, "EXPTIME": 60, "DATE-AVG": "2026-03-01T20:00:45"}, 45, "DATE-AVG", True),
+            ({"MJD-OBS": MJD_BASE + 20 / 24, "EXPTIME": 10}, 5, "MJD-OBS + EXPTIME/2", True),
+            ({"DATE-OBS": start, "DATE-END": "2026-03-01T20:01:40"}, 50, "(DATE-OBS + DATE-END)/2", True),
+            ({"DATE-END": "2026-03-01T20:01:00", "EXPTIME": 60}, 30, "DATE-END − EXPTIME/2", True),
+            ({"JD": 2400000.5 + MJD_BASE + 20 / 24}, 0, "JD", False),
+            # YaoAn-01 frames: DATE-MOD says DATE-OBS is already the middle of the exposure.
+            ({"DATE-OBS": start, "DATE-MOD": "MIDDLE", "EXPTIME": 0.01}, 0, "DATE-OBS（DATE-MOD=MIDDLE）", True),
+            ({"DATE-OBS": start, "DATE-MOD": "end", "EXPTIME": 8}, -4, "DATE-OBS（DATE-MOD=END） − EXPTIME/2", True),
+            ({"DATE-OBS": start, "DATE-MOD": "START", "EXPTIME": 8}, 4, "DATE-OBS + EXPTIME/2", True),
+            ({"DATE-OBS": start, "DATE-MOD": "2026-03-02", "EXPTIME": 8}, 4, "DATE-OBS + EXPTIME/2", True),
+        ]
+        for cards, offset, source, mid in cases:
+            with self.subTest(cards=cards):
+                found = mt.auto_time(mt.Cards(cards))
+                self.assertAlmostEqual(found.t, BASE_SECONDS + offset, delta=1e-3)
+                self.assertEqual((found.source, found.mid, found.absolute), (source, mid, True))
+                self.assertEqual(bool(found.note), not mid)
+        nothing = mt.auto_time(mt.Cards({"DATE-OBS": "2026-03-01", "OBJECT": "x"}))  # a date is not a time
+        self.assertIsNone(nothing.t)
+        self.assertIn("没有曝光时刻", nothing.note)
+        # Dates in the primary header, the image in an extension.
+        both = mt.auto_time(mt.Cards({"EXTNAME": "SCI"}, {"DATE-OBS": start, "EXPTIME": 4}))
+        self.assertAlmostEqual(both.t, BASE_SECONDS + 2, places=6)
+
+    def test_named_keyword(self):
+        cards = mt.Cards({"UTSHUT": "2026-03-01T20:00:00", "EXPT": 40, "MJDMID": 60369.5, "JDSTART": 2460370.0,
+                          "TSEC": 123.5, "BAD": "soon", "DAYONLY": "2026-03-01"})
+        cases = [
+            (("UTSHUT", "start", "auto", "EXPT"), BASE_SECONDS + 20, "UTSHUT + EXPT/2", True, True),
+            (("UTSHUT", "end", "iso", "EXPT"), BASE_SECONDS - 20, "UTSHUT − EXPT/2", True, True),
+            (("UTSHUT", "mid", "auto", ""), BASE_SECONDS, "UTSHUT", True, True),
+            (("mjdmid", "mid", "auto", ""), 60369.5 * DAY, "MJDMID", True, True),
+            (("JDSTART", "mid", "jd", ""), 60369.5 * DAY, "JDSTART", True, True),
+            (("TSEC", "start", "auto", "EXPT"), 143.5, "TSEC + EXPT/2", False, True),
+            (("TSEC", "mid", "mjd", ""), 123.5 * DAY, "TSEC", True, True),
+            (("UTSHUT", "start", "auto", "NOPE"), BASE_SECONDS, "UTSHUT", True, False),
+        ]
+        for (key, meaning, unit, exposure), t, source, absolute, mid in cases:
+            with self.subTest(key=key, meaning=meaning, unit=unit):
+                found = mt.key_time(cards, key, meaning, unit, exposure)
+                self.assertAlmostEqual(found.t, t, delta=1e-3)
+                self.assertEqual((found.source, found.absolute, found.mid), (source, absolute, mid))
+        for key, unit, note in (("MISSING", "auto", "缺少 MISSING"), ("BAD", "auto", "无法解析"),
+                                ("DAYONLY", "iso", "无法解析"), ("TSEC", "iso", "无法解析"), ("", "auto", "未指定")):
+            found = mt.key_time(cards, key, "mid", unit, "")
+            self.assertIsNone(found.t)
+            self.assertIn(note, found.note)
+
+    def test_settings_are_checked(self):
+        checked = mt.check_settings({"model": "spline", "coords": "sky", "radius": 500, "auto": "yes",
+                                     "time_key": " date-avg ", "unknown": 1})
+        self.assertEqual(checked, {**mt.DEFAULTS, "coords": "sky", "time_key": "DATE-AVG"})
+        self.assertEqual(mt.check_settings(None), mt.DEFAULTS)
+
+
+class ModelTests(unittest.TestCase):
+    """Fitting and prediction without a window."""
+
+    def test_polynomials_and_their_minimum_positions(self):
+        times = np.array([0.0, 100.0, 250.0, 400.0, 700.0])
+        x, y = 10 + 0.03 * times + 2e-5 * times ** 2, 20 - 0.01 * times
+        for degree in (1, 2, 3):
+            self.assertIsNone(mt.fit_track(times[:degree], x[:degree], y[:degree], degree))
+        line = mt.fit_track(times[:2], x[:2], y[:2], 1)
+        self.assertIsNone(line.sigma)  # two points only just fix a line
+        self.assertIsNone(line.error(1000))
+        np.testing.assert_allclose(line.at(100.0), (x[1], y[1]))
+        quad = mt.fit_track(times, x, y, 2)
+        np.testing.assert_allclose(quad.at(1000.0), (10 + 30 + 20, 20 - 10), atol=1e-9)
+        np.testing.assert_allclose(quad.rate(500.0), (0.03 + 2 * 2e-5 * 500, -0.01), atol=1e-12)
+        self.assertLess(quad.sigma, 1e-9)
+        noisy = mt.fit_track(times, x + [0.1, -0.1, 0.05, 0, -0.05], y, 1)
+        self.assertGreater(noisy.sigma, 0)
+        self.assertGreater(noisy.error(2000.0), noisy.error(300.0))  # extrapolation is less certain
+        self.assertGreater(noisy.error(300.0), noisy.sigma)  # a new position scatters at least as much
+        self.assertIsNone(mt.fit_track([5.0, 5.0, 5.0], [1, 2, 3], [1, 2, 3], 1))  # same time three times
+
+    def test_search_radius(self):
+        def at(error):
+            return mt.Prediction(0, 0, error, 0)
+        self.assertEqual(mt.search_radius(at(None), 8.0), 8.0)  # no spare positions: the user's radius
+        self.assertEqual(mt.search_radius(at(0.01), 8.0), mt.GATE_FLOOR)
+        self.assertAlmostEqual(mt.search_radius(at(1.0), 8.0), 4.0)
+        self.assertEqual(mt.search_radius(at(10.0), 8.0), 8.0)
+
+    def test_tangent_plane_round_trip(self):
+        for lon0, lat0, lon, lat in ((10, 20, 10.01, 20.02), (359.99, -30, 0.01, -29.99), (180, 89.9, 0, 89.95)):
+            xi, eta = mt.to_plane(lon, lat, lon0, lat0)
+            back = mt.from_plane(xi, eta, lon0, lat0)
+            self.assertAlmostEqual((back[0] - lon + 180) % 360 - 180, 0, places=7)
+            self.assertAlmostEqual(back[1], lat, places=9)
+        xi, eta = mt.to_plane(10.0, 20.001, 10, 20)
+        self.assertAlmostEqual(eta, 3.6, places=3)
+        self.assertAlmostEqual(xi, 0, places=9)
+
+    def times_from(self, table):
+        return lambda path: table.get(path.name, mt.FrameTime(note="头信息中没有曝光时刻"))
+
+    def test_mid_exposure_with_unequal_exposures(self):
+        # Start every 300 s, exposures of different lengths; the target is where it was at mid-exposure.
+        names = [f"f{i}.fits" for i in range(5)]
+        exposures = [30, 120, 30, 60, 300]
+        table, truth = {}, {}
+        for i, (name, exposure) in enumerate(zip(names, exposures)):
+            start = BASE_SECONDS + 300 * i
+            mid = start + exposure / 2
+            table[name] = mt.auto_time(mt.Cards({"DATE-OBS": mt.format_clock(start, True, full=True).replace(" ", "T"),
+                                                 "EXPTIME": exposure}))
+            truth[name] = (50 + 0.04 * (mid - BASE_SECONDS), 30 - 0.01 * (mid - BASE_SECONDS))
+        sequence = tuple(Path(n) for n in names)
+        marked = {Path(n): position(n, *truth[n]) for n in (names[0], names[2])}  # frame 2 skipped
+        solution = mt.solve(marked, sequence, self.times_from(table), settings())
+        self.assertTrue(solution.ok, solution.reason)
+        self.assertEqual((solution.basis, solution.needed, len(solution.usable)), ("time", 2, 2))
+        for name in names:
+            predicted = mt.predict(solution, Path(name))
+            self.assertLess(math.hypot(predicted.x - truth[name][0], predicted.y - truth[name][1]), 0.01, name)
+        # Fitting start times instead would miss by half the difference in exposure × speed.
+        starts = {n: mt.FrameTime(table[n].t - exposures[i] / 2, True, "DATE-OBS") for i, n in enumerate(names)}
+        wrong = mt.predict(mt.solve(marked, sequence, self.times_from(starts), settings()), Path(names[4]))
+        self.assertGreater(math.hypot(wrong.x - truth[names[4]][0], wrong.y - truth[names[4]][1]), 5)
+        self.assertEqual(mt.rate_text(solution, 0.0), f"{math.hypot(2.4, 0.6):.3g} px/min")
+        fast = mt.solve({p: position(p, 40 * i, 3 * i) for i, p in enumerate(sequence[:2])}, sequence,
+                        lambda p: mt.FrameTime(0.038 * sequence.index(p), True, "DATE-OBS"), settings())
+        self.assertEqual(mt.rate_text(fast, 0.0), f"{math.hypot(40, 3) / 0.038:.3g} px/s")  # a satellite
+        self.assertEqual(mt.format_clock(BASE_SECONDS + 40.5679996, True), "20:00:40.568")
+        self.assertEqual(mt.format_clock(BASE_SECONDS + 40.5679996, True, full=True), "2026-03-01 20:00:40.568")
+
+    def test_counts_exclusions_and_equal_spacing(self):
+        sequence = tuple(Path(f"g{i}.fits") for i in range(6))
+        times = {p.name: mt.FrameTime(BASE_SECONDS + 60 * i, True, "DATE-AVG") for i, p in enumerate(sequence)}
+        marked = {sequence[0]: position(sequence[0], 10, 10)}
+        one = mt.solve(marked, sequence, self.times_from(times), settings(model="quadratic"))
+        self.assertFalse(one.ok)
+        self.assertEqual((one.needed, len(one.usable)), (3, 1))
+        self.assertIn("至少需要 3 个", one.reason)
+        self.assertIsNone(mt.predict(one, sequence[1]))
+        marked[sequence[2]] = position(sequence[2], 14, 12)
+        marked[sequence[3]] = position(sequence[3], 99, 99, use=False)  # an outlier the user unticked
+        line = mt.solve(marked, sequence, self.times_from(times), settings())
+        self.assertEqual((line.chosen, len(line.usable)), (2, 2))
+        self.assertEqual(xy(mt.predict(line, sequence[5])), (20, 15))
+        self.assertAlmostEqual(line.residuals[sequence[3]], math.hypot(99 - 16, 99 - 13))
+        self.assertAlmostEqual(line.residuals[sequence[0]], 0)
+        # One ticked frame without a time: the whole track falls back to equal spacing.
+        del times[sequence[2].name]
+        fallback = mt.solve(marked, sequence, self.times_from(times), settings())
+        self.assertEqual(fallback.basis, "index")
+        self.assertIn("g2.fits 无曝光时刻", fallback.notes[0])
+        self.assertIn("已改用等间隔", fallback.notes[0])
+        self.assertEqual(mt.rate_text(fallback, 1.0), f"{math.hypot(2, 1):.3g} px/帧")
+        index = mt.solve(marked, sequence, self.times_from({}), settings(time_mode="index"))
+        self.assertEqual((index.basis, index.notes), ("index", ()))
+        self.assertEqual(xy(mt.predict(index, sequence[1])), (12, 11))
+        marked[Path("elsewhere.fits")] = position("elsewhere.fits", 0, 0)
+        outside = mt.solve(marked, sequence, self.times_from({}), settings(time_mode="index"))
+        self.assertIn("1 个位置不在当前文件列表中", outside.notes[0])
+        self.assertEqual(len(outside.usable), 2)
+        same = {p: position(p, i, i) for i, p in enumerate(sequence[:2])}
+        repeated = mt.solve(same, sequence, lambda p: mt.FrameTime(5.0, True, "X"), settings())
+        self.assertFalse(repeated.ok)
+        self.assertIn("时刻重复", repeated.reason)
+
+    def test_sky_model_follows_the_pointing(self):
+        def wcs(ra, dec):
+            w = WCS(naxis=2)
+            w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+            w.wcs.crval, w.wcs.crpix, w.wcs.cdelt = [ra, dec], [50, 50], [-1 / 3600, 1 / 3600]
+            w.wcs.set()
+            return w
+
+        # The telescope dithers between frames; the target moves 2″ per frame on the sky.
+        sequence = tuple(Path(f"s{i}.fits") for i in range(4))
+        dithers = ((0, 0), (0.004, 0), (0, 0.003), (0.004, 0.003))
+        frames = {p: wcs(150 + dithers[i][0], 2.0 + dithers[i][1]) for i, p in enumerate(sequence)}
+        world = {p: (150.001 + 2 / 3600 * i / math.cos(math.radians(2)), 2.0005) for i, p in enumerate(sequence)}
+        pixels = {p: mt.sky_to_pixel(frames[p], *world[p]) for p in sequence}
+        marked = {}
+        for p in sequence[:2]:
+            marked[p] = position(p, *pixels[p])
+            marked[p].lon, marked[p].lat = mt.pixel_to_sky(frames[p], *pixels[p])
+        times = lambda p: mt.FrameTime(60.0 * sequence.index(p), True, "DATE-AVG")  # noqa: E731
+        sky = mt.solve(marked, sequence, times, settings(coords="sky"))
+        self.assertTrue(sky.ok, sky.reason)
+        self.assertEqual(sky.unit, "″")
+        predicted = mt.predict(sky, sequence[3], frames[sequence[3]])
+        self.assertLess(math.hypot(predicted.x - pixels[sequence[3]][0], predicted.y - pixels[sequence[3]][1]), 0.01)
+        self.assertIsNone(mt.predict(sky, sequence[3]))  # needs that frame's WCS
+        self.assertIn("″/min · PA 90°", mt.rate_text(sky, 60.0))
+        flat = mt.predict(mt.solve(marked, sequence, times, settings()), sequence[3])
+        self.assertGreater(math.hypot(flat.x - pixels[sequence[3]][0], flat.y - pixels[sequence[3]][1]), 10)
+        marked[sequence[2]] = position(sequence[2], 1, 1)  # a frame without WCS
+        without = mt.solve(marked, sequence, times, settings(coords="sky"))
+        self.assertIn("1 个位置所在帧没有天球 WCS", without.notes[0])
+        self.assertEqual(len(without.usable), 2)
+
+
+def mt_loaded():
+    """The plugin module the host loaded (not this file's own copy)."""
+    return sys.modules["astroview_lite_plugin_moving_target"]
+
+
+def write_sequence(folder: Path, count=6, *, dated=True, exposures=(30, 90, 30, 60, 120, 30), static=(130, 95),
+                   neighbours=None):
+    """FITS frames, one every 300 s, with a target moving 0.05 px/s right and 0.02 px/s up at mid-exposure.
+
+    ``neighbours`` maps a frame index to (dx, dy, flux) of a star beside the target on that frame.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    truth = {}
+    for i in range(count):
+        exposure = exposures[i % len(exposures)]
+        start = 300.0 * i
+        mid = start + exposure / 2
+        x, y = 25 + 0.05 * mid, 20 + 0.02 * mid
+        data = star((120, 160), x, y, seed=10 + i) + star((120, 160), *static, seed=50 + i) - 100
+        if neighbours and i in neighbours:
+            dx, dy, flux = neighbours[i]
+            data += star((120, 160), x + dx, y + dy, flux=flux, noise=0, background=0)
+        header = fits.Header()
+        if dated:
+            header["DATE-OBS"] = (BASE + timedelta(seconds=start)).isoformat(timespec="milliseconds")
+            header["EXPTIME"] = float(exposure)
+        path = folder / f"frame_{i + 1:02d}.fits"
+        fits.PrimaryHDU(data.astype(np.float32), header).writeto(path)
+        truth[path] = (x, y)
+    return truth
+
+
+@unittest.skipIf(sep is None, "sep is not installed")
+class TrackerTests(unittest.TestCase):
+    """The plugin loaded with sep_base and sep_centroid into a window."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.settings = QSettings(str(self.dir / "settings.ini"), QSettings.Format.IniFormat)
+        self.window = MainWindow(self.settings)
+        self.window.resize(800, 600)
+        self.window.show()
+        self.canvas = self.window.canvas
+        self.host = PluginHost(self.window, self.settings)
+        self.host.load([EXAMPLES])
+        self.assertIn("moving_target", self.host.loaded(), self.host.get("moving_target").error)
+        self.tracker = self.host.service("moving_target")
+
+    def tearDown(self):
+        if self.tracker.panel is not None:
+            self.tracker.panel.close()
+        self.window.close()
+        self._tmp.cleanup()
+
+    def open(self, folder):
+        self.window.open_paths([folder])
+        self.assertTrue(wait_for(self.window.frameChanged), "load timed out")
+
+    def go(self, path):
+        self.assertTrue(self.tracker.show(path))
+        self.assertTrue(wait_for(self.window.frameChanged), "load timed out")
+        self.assertEqual(self.window.frame.path, path)
+
+    def mark_near(self, truth, path, dx=1.2, dy=-0.8):
+        self.go(path)
+        x, y = truth[path]
+        return self.tracker.mark(x + dx, y + dy)
+
+    def shapes(self, kind):
+        return [s for s in self.canvas.overlay("moving_target") if isinstance(s, kind)]
+
+    def test_actions_and_shortcuts(self):
+        info = self.host.get("moving_target")
+        self.assertEqual([a.text() for a in info.actions], ["标记移动目标", "移动目标面板…", "移动目标 HUD"])
+        self.assertEqual([a.shortcut().toString() for a in info.actions], ["M", "Shift+M", ""])
+        self.assertEqual(info.warnings, [])
+
+    def test_mark_skip_predict_and_refine(self):
+        truth = write_sequence(self.dir / "seq")
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        self.assertEqual(self.tracker.context.files().paths, tuple(frames))
+        # Mark with M and a click on frame 1.
+        self.tracker.mark_action.trigger()
+        self.assertTrue(self.canvas.is_picking())
+        x, y = truth[frames[0]]
+        click(self.canvas, self.canvas.image_to_widget(QPointF(x + 1.5, self.window.frame.height - y - 0.5 + 1)))
+        first = self.tracker.positions[frames[0]]
+        self.assertEqual(first.kind, "click")
+        self.assertLess(math.hypot(first.x - x, first.y - y), 0.1)
+        self.assertIsNotNone(self.canvas.hud("moving_target"))  # shown once the track has a position
+        # Frame 3 (frame 2 skipped).
+        self.mark_near(truth, frames[2])
+        solution = self.tracker.solution
+        self.assertTrue(solution.ok, solution.reason)
+        self.assertEqual(solution.basis, "time")
+        # Every other frame is predicted within the centroid noise, before and after the marks.
+        for path in (frames[1], frames[5]):
+            self.go(path)
+            prediction = mt.predict(self.tracker.solution, path)
+            self.assertLess(math.hypot(prediction.x - truth[path][0], prediction.y - truth[path][1]), 0.3)
+            cross, = self.shapes(OverlayCross)
+            self.assertAlmostEqual(cross.x, prediction.x + 0.5)
+            self.assertAlmostEqual(cross.y, self.window.frame.height - prediction.y - 0.5)
+            dashed = [s for s in self.shapes(OverlayCircle) if s.dashed]
+            self.assertEqual(len(dashed), 1)
+            self.assertEqual(dashed[0].radius, 8.0)
+            self.assertEqual(len(self.shapes(OverlayLine)), 1)
+            self.assertEqual(len([s for s in self.shapes(OverlayCircle) if not s.dashed]), 2)  # other marks
+        rows = dict(self.tracker.hud_rows())
+        self.assertEqual(rows["模型"], "线性（匀速） · 2 个位置（至少 2 个）")
+        self.assertEqual(rows["时刻"], "DATE-OBS + EXPTIME/2")
+        self.assertEqual(rows["本帧"], "预测")
+        self.assertEqual(rows["速度"], f"{math.hypot(3.0, 1.2):.3g} px/min")
+        self.assertIsNotNone(self.canvas.hud("moving_target"))
+        self.canvas.grab()  # the new shapes paint
+        # Refinement: frames reached later are detected at the prediction and join the fit.
+        self.tracker.update_settings({"auto": True})
+        self.assertEqual(self.tracker.positions[frames[5]].kind, "auto")  # the frame shown
+        self.go(frames[3])
+        detected = self.tracker.positions[frames[3]]
+        self.assertEqual(detected.kind, "auto")
+        self.assertLess(math.hypot(detected.x - truth[frames[3]][0], detected.y - truth[frames[3]][1]), 0.1)
+        self.assertEqual(len(self.tracker.solution.usable), 4)
+        self.assertIsNotNone(self.tracker.solution.fit.sigma)
+        # Removed targets are not detected again; unticked ones stay but leave the fit.
+        self.tracker.remove([frames[3]])
+        self.go(frames[4])
+        self.go(frames[3])
+        self.assertNotIn(frames[3], self.tracker.positions)
+        self.tracker.set_use(frames[4], False)
+        self.go(frames[4])
+        self.assertEqual(len(self.tracker.solution.usable), 3)
+        grey = [s for s in self.shapes(OverlayCircle) if s.color.name() == "#8c8c8c"]
+        self.assertEqual(len(grey), 1)
+        self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "自动（不参与拟合）")
+
+    def test_quadratic_needs_three_and_track_all(self):
+        truth = write_sequence(self.dir / "seq", count=8)
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        self.tracker.update_settings({"model": "quadratic"})
+        self.mark_near(truth, frames[0])
+        self.mark_near(truth, frames[3])
+        self.assertFalse(self.tracker.solution.ok)
+        self.assertEqual(dict(self.tracker.hud_rows())["状态"], "已有 2 个可用位置，二次（匀加速）至少需要 3 个")
+        self.assertEqual(self.tracker.track_all(), (0, 0))
+        self.mark_near(truth, frames[5])
+        self.assertEqual(self.tracker.remove([frames[7]]), 0)  # no target there: nothing to remove
+        self.tracker.dismissed.add(frames[7])  # as if the user had removed its target
+        found, checked = self.tracker.track_all()
+        self.assertEqual((found, checked), (4, 4))
+        self.assertEqual(set(self.tracker.positions), set(frames) - {frames[7]})
+        for path, p in self.tracker.positions.items():
+            self.assertLess(math.hypot(p.x - truth[path][0], p.y - truth[path][1]), 0.1, path.name)
+        fit = self.tracker.solution.fit
+        self.assertLess(abs(fit.cu[2]), 0.2)  # straight motion: little curvature
+        with mock.patch.object(mt_loaded(), "OTHER_MARKS", 3):  # a long pass: the other frames' rings are thinned
+            self.tracker.refresh()
+            rings = [s for s in self.shapes(OverlayCircle) if not s.dashed and s.width == 1.0]
+            self.assertEqual(len(rings), 3)
+
+    def test_a_well_constrained_track_ignores_a_neighbour_star(self):
+        truth = write_sequence(self.dir / "seq", count=6, neighbours={4: (4.5, -4.0, 60000.0)})
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        x, y = truth[frames[4]]
+        blended = self.tracker.centroid.measure_at(fits.getdata(frames[4]), x, y, max_offset=8)
+        self.assertGreater(math.hypot(blended.x - x, blended.y - y), 3)  # SEP's centroid lands on the star
+        for path in frames[:3]:
+            self.mark_near(truth, path)
+        self.assertIsNotNone(mt.predict(self.tracker.solution, frames[4]).error)  # a spare position
+        found, checked = self.tracker.track_all()
+        self.assertEqual((found, checked), (2, 3))
+        self.assertNotIn(frames[4], self.tracker.positions)
+        self.go(frames[4])
+        dashed, = [s for s in self.shapes(OverlayCircle) if s.dashed]
+        self.assertEqual(dashed.radius, mt.GATE_FLOOR)
+        # Without spare positions the user's radius applies, and the star would be taken.
+        self.tracker.new_track()
+        self.mark_near(truth, frames[0])
+        self.mark_near(truth, frames[2])
+        self.tracker.update_settings({"auto": True})
+        self.go(frames[4])
+        self.assertGreater(math.hypot(self.tracker.positions[frames[4]].x - x,
+                                      self.tracker.positions[frames[4]].y - y), 3)
+        self.assertGreater(self.tracker.solution.residuals[frames[4]], 0.1)
+
+    def test_equal_spacing_without_times_and_panel(self):
+        truth = write_sequence(self.dir / "plain", count=5, dated=False, exposures=(60,))
+        frames = list(truth)
+        self.open(self.dir / "plain")
+        self.mark_near(truth, frames[0])
+        self.mark_near(truth, frames[2])
+        solution = self.tracker.solution
+        self.assertEqual(solution.basis, "index")
+        self.assertIn("已改用等间隔", solution.notes[0])
+        self.assertEqual(dict(self.tracker.hud_rows())["时刻"], "等间隔（按帧序号）")
+        prediction = mt.predict(solution, frames[1])
+        self.assertLess(math.hypot(prediction.x - truth[frames[1]][0], prediction.y - truth[frames[1]][1]), 0.2)
+        self.tracker.open_panel()
+        panel = self.tracker.panel
+        self.assertTrue(panel.isVisible())
+        self.assertEqual(panel.table.rowCount(), 5)
+        self.assertEqual(panel.table.item(1, 3).text(), "预测")
+        self.assertEqual(panel.table.item(2, 3).text(), "单击")
+        self.assertEqual(panel.table.item(2, 2).text(), "无")
+        self.assertTrue(panel.table.item(2, 0).font().bold())  # the frame shown
+        self.assertIn("至少需要 2 个", panel.count_label.text())
+        # Unticking in the table leaves the fit; the counts show it.
+        panel.table.item(0, panel.FIT_COLUMN).setCheckState(Qt.CheckState.Unchecked)
+        self.assertFalse(self.tracker.positions[frames[0]].use)
+        self.assertIn("已选 2 个位置，参与拟合 1 个", panel.count_label.text())
+        panel.table.item(0, panel.FIT_COLUMN).setCheckState(Qt.CheckState.Checked)
+        # Model choice in the panel shows the minimum.
+        panel.model_combo.setCurrentIndex(panel.model_combo.findData("cubic"))
+        self.assertEqual(self.tracker.settings["model"], "cubic")
+        self.assertIn("三次至少需要 4 个", panel.count_label.text())
+        panel.model_combo.setCurrentIndex(0)
+        panel.time_combo.setCurrentIndex(panel.time_combo.findData("index"))
+        self.assertEqual(self.tracker.solution.notes, ())
+        self.assertEqual(panel.table.item(1, 2).text(), "#2")
+        # Double-click jumps; delete removes.
+        panel._double_clicked(3, 1)
+        self.assertTrue(wait_for(self.window.frameChanged))
+        self.assertEqual(self.window.frame.path, frames[3])
+        panel.table.selectRow(2)
+        panel.delete_selected()
+        self.assertNotIn(frames[2], self.tracker.positions)
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            panel.new_track()
+        self.assertEqual(self.tracker.positions, {})
+        self.assertIsNone(self.canvas.hud("moving_target"))
+        self.assertEqual(self.canvas.overlay("moving_target"), [])
+
+    def test_named_keyword_and_csv(self):
+        truth = write_sequence(self.dir / "seq", count=4)
+        frames = list(truth)
+        for i, path in enumerate(frames):  # a mid-exposure time in seconds under another name
+            with fits.open(path, mode="update") as hdul:
+                hdul[0].header["TMID"] = 300.0 * i + hdul[0].header["EXPTIME"] / 2
+                del hdul[0].header["DATE-OBS"]
+        self.open(self.dir / "seq")
+        self.tracker.update_settings({"time_mode": "key", "time_key": "tmid", "time_meaning": "mid"})
+        self.mark_near(truth, frames[0])
+        self.mark_near(truth, frames[1])
+        solution = self.tracker.solution
+        self.assertEqual((solution.basis, solution.absolute), ("time", False))
+        prediction = mt.predict(solution, frames[3])
+        self.assertLess(math.hypot(prediction.x - truth[frames[3]][0], prediction.y - truth[frames[3]][1]), 0.3)
+        target = self.dir / "out" / "track"
+        target.parent.mkdir()
+        self.host.save_dialog = lambda caption, suggested, file_filter: str(target)
+        written = self.tracker.export_csv()
+        self.assertEqual(written, target.with_suffix(".csv"))
+        lines = written.read_text(encoding="utf-8-sig").splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(lines[0].startswith("序号,文件,状态,参与拟合,时刻,MJD,时刻来源,X,Y"))
+        first = lines[1].split(",")
+        self.assertEqual(first[:4], ["1", str(frames[0]), "单击", "是"])
+        self.assertEqual(first[6], "TMID")
+        self.assertEqual(lines[4].split(",")[2], "预测")
+
+    def test_register_needs_new_host_and_centroid(self):
+        context = mock.Mock(spec=["hud", "on_frame_changed", "service"])
+        with self.assertRaisesRegex(RuntimeError, "0.3.0"):
+            mt.register(context)
+        context = mock.Mock()
+        context.service.side_effect = LookupError("none")
+        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.3.0"):
+            mt.register(context)
+        context.service.side_effect = None
+        context.service.return_value = object()
+        with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.3.0"):
+            mt.register(context)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -94,6 +94,25 @@ class PluginImportTests(unittest.TestCase):
         self.assertEqual({p.name for p in self.installed.iterdir()}, {"one", "two"})
         self.assertEqual(default_dirs(), [self.override, self.installed])
 
+    def test_observatory_sites_provides_yaoan_fits_coordinates(self):
+        examples = Path(__file__).resolve().parents[1] / "plugin-examples"
+        if not examples.exists():
+            self.skipTest("Optional plugin examples are not present in this checkout")
+        info, = self.host.import_plugin(examples / "observatory_sites")
+        self.assertEqual((info.id, info.status), ("observatory_sites", "loaded"))
+        self.assertEqual(info.actions, [])
+
+        catalog = self.host.service("observatory_sites")
+        site = catalog.get("yaoan")
+        self.assertEqual((site.longitude_deg, site.latitude_deg, site.altitude_m),
+                         (101.18167, 25.52694, 2015.0))
+        self.assertIn(site, catalog.list_sites())
+        for name in (" YAOAN ", "YaoAn-01", "姚安", "姚安测站"):
+            with self.subTest(name=name):
+                self.assertIs(catalog.get(name), site)
+        with self.assertRaises(KeyError):
+            catalog.get("unknown-site")
+
     def test_import_unpacked_bundle_with_dependencies(self):
         source = self.root / "download"
         self.folder(files("client", requires=["library"]), "download/a-client")

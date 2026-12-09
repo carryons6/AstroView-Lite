@@ -223,6 +223,29 @@ class CentroidPluginTests(unittest.TestCase):
         self.assertEqual(self.measure_action.shortcut().toString(), "Q")
         self.assertTrue((EXAMPLES / "sep_base" / "licenses" / "LGPL_LICENSE.txt").is_file())
 
+    def test_measure_at_draws_nothing_and_takes_a_search_distance(self):
+        api = self.host.service("sep_centroid")
+        self.open(self.write_fits(star((80, 100), 40.3, 30.6, 1.5)))
+        other = star((60, 60), 20.2, 25.7, 2.0)  # any frame, not only the one shown
+        result = api.measure_at(other, 21, 25)
+        self.assertTrue(result.ok, result.reason)
+        self.assertLess(np.hypot(result.x - 20.2, result.y - 25.7), 0.05)
+        self.assertEqual(dict(result.params), api.params())  # the current parameters
+        self.assertIsNone(api.last())
+        self.assertEqual(self.canvas.overlay("sep_centroid"), [])
+        far = api.measure_at(other, 20.2 + 12, 25.7)
+        self.assertFalse(far.ok)
+        self.assertIn("超过", far.reason)
+        self.assertTrue(api.measure_at(other, 20.2 + 12, 25.7, max_offset=15).ok)
+        self.assertEqual(api.measure_at(other, 20, 25, max_offset=1e6).params["max_offset"], 100.0)
+        self.assertEqual(api.measure_at(other, 20, 25, max_offset=0).params["max_offset"], 1.0)
+        self.assertEqual(api.params()["max_offset"], 8.0)  # the saved parameters are unchanged
+
+    def write_fits(self, data, name="img.fits"):
+        path = self.dir / name
+        fits.PrimaryHDU(np.asarray(data, np.float32)).writeto(path)
+        return path
+
     def test_atomic_settings_repaired_persistence_and_subscription(self):
         api = self.host.service("sep_centroid")
         defaults = api.params()
@@ -351,7 +374,7 @@ class CentroidPluginTests(unittest.TestCase):
 
 
 class MissingSepTests(unittest.TestCase):
-    """Without SEP the two plugins stay off and the rest of the viewer works."""
+    """The viewer and independent plugins keep working without SEP."""
 
     def test_dependants_are_not_loaded(self):
         tmp = tempfile.TemporaryDirectory()
@@ -366,7 +389,7 @@ class MissingSepTests(unittest.TestCase):
         self.assertIn("找不到 SEP", host.get("sep_base").error)
         self.assertEqual(host.get("sep_centroid").status, "failed")
         self.assertIn("依赖插件 sep_base 未能加载", host.get("sep_centroid").error)
-        self.assertEqual(host.loaded(), ["png_export"])
+        self.assertCountEqual(host.loaded(), ["observatory_sites", "png_export"])
 
 
 if __name__ == "__main__":

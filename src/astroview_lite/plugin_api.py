@@ -18,10 +18,13 @@ For ordinary images row 0 is the top row.
 
 Threads: everything here runs on the GUI thread, including action callbacks.
 
-Experimental extension of API 1 (AstroView Lite 0.2.0): :class:`Hud`,
-:meth:`PluginContext.hud` and :meth:`PluginContext.on_frame_changed`. The
-plugin API version stays 1; a plugin that needs them checks
-``hasattr(context, "hud")`` and declines to start on an older viewer.
+Experimental extensions of API 1. AstroView Lite 0.2.0: :class:`Hud`,
+:meth:`PluginContext.hud` and :meth:`PluginContext.on_frame_changed`.
+AstroView Lite 0.3.0: :meth:`PluginContext.files`,
+:meth:`PluginContext.show_file`, :meth:`Overlay.add_cross`,
+:meth:`Overlay.add_line` and dashed circles. The plugin API version stays 1;
+a plugin that needs them checks ``hasattr(context, "files")`` (or
+``"hud"``) and declines to start on an older viewer.
 
 Modules a plugin may import in the portable build: NumPy, Astropy, PySide6's
 QtCore, QtGui, QtWidgets and QtNetwork, and the parts of the standard library
@@ -44,8 +47,8 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
 
 API_VERSION = 1
-__all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplaySnapshot", "FrameView", "Hud", "Overlay",
-           "PluginContext"]
+__all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplaySnapshot", "FileSequence", "FrameView", "Hud",
+           "Overlay", "PluginContext"]
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,25 @@ class FrameView:
         return self.kind == "fits"
 
 
+@dataclass(frozen=True)
+class FileSequence:
+    """The files the viewer steps through with ←/→ (experimental, AstroView Lite 0.3.0).
+
+    ``paths`` are in display order: the folder's images in natural order, or
+    the files opened together. ``index`` is the position of the file on
+    screen in ``paths``, or -1 when nothing is shown or the file shown is not
+    in the list. The list changes when files are added to or removed from the
+    folder, or another folder is opened; ask again rather than keeping it.
+    """
+
+    paths: tuple[Path, ...] = ()
+    index: int = -1
+
+    @property
+    def current(self) -> Path | None:
+        return self.paths[self.index] if 0 <= self.index < len(self.paths) else None
+
+
 class Overlay:
     """A plugin's own drawing layer over the image (pixel coordinates as above).
 
@@ -119,9 +141,35 @@ class Overlay:
         self._info = info
 
     def add_circle(self, x: float, y: float, radius: float, color: QColor | str = "#33dd55",
-                   width: float = 2.0) -> None:
-        """Circle of ``radius`` image pixels centred on pixel position (x, y) of the frame shown."""
-        self._host.overlay_add_circle(self._info, x, y, radius, QColor(color), width)
+                   width: float = 2.0, *, dashed: bool = False) -> None:
+        """Circle of ``radius`` image pixels centred on pixel position (x, y) of the frame shown.
+
+        ``dashed`` is an experimental extension (AstroView Lite 0.3.0).
+        """
+        self._host.overlay_add_circle(self._info, x, y, radius, QColor(color), width, dashed=bool(dashed))
+
+    def add_cross(self, x: float, y: float, size: float = 8.0, color: QColor | str = "#ffaa28",
+                  width: float = 2.0) -> None:
+        """Upright cross centred on pixel position (x, y); ``size`` is the arm length in screen pixels.
+
+        Experimental extension of API 1 (AstroView Lite 0.3.0).
+        """
+        self._host.overlay_add_cross(self._info, x, y, size, QColor(color), width)
+
+    def add_line(self, points: Iterable[tuple[float, float]], color: QColor | str = "#ffaa28",
+                 width: float = 1.5, *, dashed: bool = False) -> None:
+        """Polyline through pixel positions ``points`` (at least two) of the frame shown.
+
+        Experimental extension of API 1 (AstroView Lite 0.3.0).
+        """
+        checked = []
+        for point in points:
+            if isinstance(point, (str, bytes)) or len(point) != 2:
+                raise TypeError(f"折线的点须为 (x, y) 二元组：{point!r}")
+            checked.append((float(point[0]), float(point[1])))
+        if len(checked) < 2:
+            raise ValueError("折线至少需要两个点")
+        self._host.overlay_add_line(self._info, tuple(checked), QColor(color), width, dashed=bool(dashed))
 
     def clear(self) -> None:
         """Remove this plugin's shapes from the frame shown; other frames keep theirs."""
@@ -270,6 +318,19 @@ class PluginContext:
         plugin's failures.
         """
         self._host.on_frame_changed(self._info, callback)
+
+    # ------------------------------------------- experimental (0.3.0)
+    def files(self) -> FileSequence:
+        """The files the viewer steps through, and which one is shown (see :class:`FileSequence`)."""
+        return self._host.file_sequence()
+
+    def show_file(self, path: Path | str) -> bool:
+        """Show ``path``, a file of :meth:`files`, as ←/→ would; False when it is not in the list.
+
+        The HDU and cube plane chosen for the other files are kept. The image
+        appears after the call returns, when :meth:`on_frame_changed` fires.
+        """
+        return self._host.show_file(Path(path))
 
     # ------------------------------------------------- between plugins
     def provide(self, name: str, service: Any) -> None:

@@ -562,6 +562,19 @@ class MainWindow(QMainWindow):
             self._direction = 1 if direction > 0 else -1
         self._request(self._files[self._index], self._hdu_choice, self._plane_choice, keep_view)
 
+    def file_list(self) -> list[Path]:
+        """The files ←/→ step through, in order."""
+        return list(self._files)
+
+    def show_file(self, path: Path) -> bool:
+        """Show ``path`` from the file list, keeping the view; False when it is not in the list."""
+        try:
+            index = self._files.index(Path(path))
+        except ValueError:
+            return False
+        self.go_to(index, keep_view=True, direction=1 if index >= self._index else -1)
+        return True
+
     def step(self, delta: int) -> None:
         count = len(self._files)
         if count < 2:

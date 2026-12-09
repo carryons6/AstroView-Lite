@@ -358,6 +358,21 @@ class CentroidService:
         self._sync_frame()
         return self._last
 
+    def measure_at(self, data, x, y, *, wcs=None, max_offset=None):
+        """Measure with the current parameters without drawing or changing the last result (1.3.0).
+
+        ``data`` is a 2-D FITS array (any frame, not only the one shown) and
+        (x, y) a zero-based pixel position on it. ``max_offset`` replaces the
+        matching distance in pixels (clipped to its allowed range); the
+        result may still lie up to four semi-major axes away, so callers that
+        need a strict radius check the distance themselves.
+        """
+        params = dict(self._params)
+        if max_offset is not None:
+            spec = BY_NAME["max_offset"]
+            params["max_offset"] = float(min(spec.maximum, max(spec.minimum, max_offset)))
+        return measure(self._sep, np.asarray(data), x, y, params, wcs=wcs)
+
     def _run(self, frame, x, y, *, replace_last=False):
         result = measure(self._sep, frame.data, x, y, self._params, wcs=frame.wcs)
         if replace_last and self._last.ok:
