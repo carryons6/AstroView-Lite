@@ -1,22 +1,36 @@
 <#
 Build the optional Windows plugin archive, independently of the portable app:
-  powershell -NoProfile -File scripts/build_plugins.ps1 [-Python C:\path\python.exe]
+  powershell -NoProfile -File scripts/build_plugins.ps1 [-Python C:\path\python.exe] [-ArtifactsOnly]
   artifacts/AstroViewLite-<version>-win64-plugins.zip
+The default build also delivers the complete ZIP to %USERPROFILE%\Desktop\AVL.
 Import this archive from the viewer's plugin manager.
 The vendor binary must match the release runtime and sep_base's license notice.
 #>
 [CmdletBinding()]
 param(
     [string]$Python = (Join-Path $env:USERPROFILE 'anaconda3\envs\astroview-release\python.exe'),
-    [string]$PluginSource
+    [string]$PluginSource,
+    [switch]$ArtifactsOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Get-PluginZipHash([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha256.ComputeHash($stream)) }
+    finally {
+        $sha256.Dispose()
+        $stream.Dispose()
+    }
+}
+
 $root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $PluginSource) { $PluginSource = Join-Path $root 'plugin-examples' }
 $artifacts = Join-Path $root 'artifacts'
 $temporaryZip = Join-Path $artifacts ("plugins-" + [guid]::NewGuid().ToString('N') + '.tmp')
+$deliveryTemp = $null
 $originalPath = $env:PATH
 try {
     $Python = (Resolve-Path -LiteralPath $Python).Path
@@ -59,6 +73,23 @@ try {
     } finally { $archive.Dispose() }
     Move-Item -LiteralPath $temporaryZip -Destination $zip -Force
     Write-Host "Plugin zip: $zip"
+    if (-not $ArtifactsOnly) {
+        $deliveryDir = Join-Path $env:USERPROFILE 'Desktop\AVL'
+        $null = [IO.Directory]::CreateDirectory($deliveryDir)
+        $deliveryZip = Join-Path $deliveryDir ([IO.Path]::GetFileName($zip))
+        $deliveryTemp = Join-Path $deliveryDir ([IO.Path]::GetFileName($temporaryZip))
+        [IO.File]::Copy($zip, $deliveryTemp)
+        if ((Get-PluginZipHash $deliveryTemp) -ne (Get-PluginZipHash $zip)) {
+            throw "Desktop copy differs from $zip"
+        }
+        try {
+            [IO.File]::Move($deliveryTemp, $deliveryZip)
+        } catch [IO.IOException] {
+            if (-not [IO.File]::Exists($deliveryZip)) { throw }
+            [IO.File]::Replace($deliveryTemp, $deliveryZip, [System.Management.Automation.Language.NullString]::Value)
+        }
+        Write-Host "Delivered plugin zip: $deliveryZip"
+    }
 }
 catch {
     Write-Error -Message $_.Exception.Message -ErrorAction Continue
@@ -66,6 +97,7 @@ catch {
 }
 finally {
     $env:PATH = $originalPath
+    if ($deliveryTemp -and [IO.File]::Exists($deliveryTemp)) { [IO.File]::Delete($deliveryTemp) }
     if (Test-Path -LiteralPath $temporaryZip) { Remove-Item -LiteralPath $temporaryZip -Force }
 }
 exit 0

@@ -93,6 +93,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
 
 便携主程序和插件包分开发布。解压主程序即可看图。需要扩展功能时，在主窗口工具栏点击 **插件…**，空窗口也可以打开。
 
+**插件包固定放在桌面 `AVL` 文件夹。** 每次有插件更新，打包脚本将完整的 `AstroViewLite-<主程序版本>-win64-plugins.zip` 放入 `%USERPROFILE%\Desktop\AVL\`。在“插件…”中选择“导入 ZIP”，直接打开这里的压缩包。同一主程序版本的插件更新会替换同名 ZIP。
+
 - **导入 ZIP**　选择单独下载的 `AstroViewLite-<版本>-win64-plugins.zip`，可一次安装并加载包内插件。
 - **导入文件夹**　选择单个含 `plugin.json` 的插件文件夹，或选择解压后直接包含多个插件子目录的文件夹。管理页会显示每项的加载结果和缺少的依赖。
 - 导入成功后即可使用。便携版将插件保存在 exe 旁的 `plugins` 目录，下次启动自动加载。手动安装仍可将插件文件夹放到这里后重启。源码工作区的安装目录为项目下的 `plugins`，也可通过 `ASTROVIEW_LITE_PLUGINS` 指定额外的搜索目录。
@@ -163,8 +165,12 @@ powershell -NoProfile -File scripts\build_windows.ps1
 
 默认使用 `astroview-release` conda 环境（需另装 PyInstaller），其他环境用 `-Python 路径\python.exe` 指定。
 
-另行构建可供管理页面直接导入的 Windows 插件包时，在装有对应 SEP 编译模块的环境中运行以下命令，生成 `artifacts\AstroViewLite-<版本>-win64-plugins.zip`。
+在装有对应 SEP 编译模块的环境中运行以下命令，生成完整插件 ZIP。脚本在 `artifacts\` 保留构建产物，并将同一份 ZIP 交付到桌面 `AVL`。隔离测试时可加 `-ArtifactsOnly` 将产物只写到 `artifacts\`。
 
 ```powershell
 powershell -NoProfile -File scripts\build_plugins.ps1
 ```
+
+## AI 工作交接
+
+所有参与本项目的 AI 必须在报告完工前，将自己完成的工作追加到[项目交接记录](交接记录.md)。接手时先查看最近记录。具体要求见 [AGENTS.md](AGENTS.md)。
