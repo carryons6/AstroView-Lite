@@ -13,7 +13,9 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QFontMetricsF, QImage, QPainter, QPen
+from PySide6.QtGui import (
+    QColor, QFont, QFontDatabase, QFontMetrics, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
+)
 from PySide6.QtWidgets import QApplication, QWidget
 
 BACKGROUND = QColor(22, 22, 24)
@@ -78,7 +80,25 @@ class OverlayLine:
     dashed: bool = False
 
 
-OverlayShape = OverlayCircle | OverlayCross | OverlayLine
+@dataclass
+class OverlayText:
+    """A one-line label next to an image position, with a dark outline so it reads on any image.
+
+    The text's left end, centred vertically, sits ``dx``, ``dy`` logical pixels
+    (right, down) from the position. ``size`` is a point size; 0 uses the
+    canvas font.
+    """
+
+    x: float
+    y: float
+    text: str
+    color: QColor
+    size: float = 0.0
+    dx: float = 0.0
+    dy: float = 0.0
+
+
+OverlayShape = OverlayCircle | OverlayCross | OverlayLine | OverlayText
 
 
 @dataclass(frozen=True)
@@ -762,8 +782,12 @@ class ImageCanvas(QWidget):
         view = QRectF(self.rect())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setBrush(Qt.BrushStyle.NoBrush)
+        labels = []
         for shapes in self._overlays.values():
             for shape in shapes:
+                if isinstance(shape, OverlayText):
+                    labels.append(shape)
+                    continue
                 pen = QPen(shape.color, shape.width)
                 pen.setCosmetic(True)
                 if getattr(shape, "dashed", False):
@@ -790,7 +814,27 @@ class ImageCanvas(QWidget):
                     painter.drawLine(QPointF(centre.x(), centre.y() - arm), QPointF(centre.x(), centre.y() + arm))
                 else:
                     painter.drawEllipse(centre, radius, radius)
+        for label in labels:  # over the shapes, so a track line does not cross the text
+            self._paint_label(painter, origin + QPointF(label.x, label.y) * self._scale, label, view)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
+    def _paint_label(self, painter: QPainter, anchor: QPointF, label: OverlayText, view: QRectF) -> None:
+        font = QFont(self.font())
+        if label.size > 0:
+            font.setPointSizeF(label.size)
+        font.setBold(True)
+        metrics = QFontMetricsF(font)
+        left = anchor.x() + label.dx
+        baseline = anchor.y() + label.dy + (metrics.ascent() - metrics.descent()) / 2
+        box = QRectF(left, baseline - metrics.ascent(), metrics.horizontalAdvance(label.text), metrics.height())
+        if not view.intersects(box.adjusted(-3, -3, 3, 3)):
+            return
+        path = QPainterPath()
+        path.addText(QPointF(left, baseline), font, label.text)
+        outline = QPen(QColor(0, 0, 0, 200), 3.0)
+        outline.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.strokePath(path, outline)
+        painter.fillPath(path, label.color)
 
     def _paint_marker(self, painter: QPainter) -> None:
         centre = self.image_to_widget(self._marker)

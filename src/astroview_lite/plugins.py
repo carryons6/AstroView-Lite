@@ -35,7 +35,7 @@ from PySide6.QtCore import QLockFile, QObject, QPointF, QSettings, QStandardPath
 from PySide6.QtGui import QAction, QColor, QKeySequence
 from PySide6.QtWidgets import QMenu
 
-from .canvas import HudPanel, OverlayCircle, OverlayCross, OverlayLine, OverlayShape
+from .canvas import HudPanel, OverlayCircle, OverlayCross, OverlayLine, OverlayShape, OverlayText
 from .plugin_api import API_VERSION, DisplaySnapshot, FileSequence, FrameView, HudEntry, PluginContext
 from .plugin_import import PluginImportError, install_package
 
@@ -719,6 +719,12 @@ class PluginHost(QObject):
         frame = self._overlay_target()
         canvas_points = tuple(to_canvas(frame, x, y) for x, y in points)
         self._add_shape(info, OverlayLine(canvas_points, QColor(color), float(width), bool(dashed)))
+
+    def overlay_add_text(self, info: PluginInfo, x: float, y: float, text: str, color: QColor,
+                         size: float, dx: float, dy: float) -> None:
+        frame = self._overlay_target()
+        u, v = to_canvas(frame, x, y)
+        self._add_shape(info, OverlayText(u, v, str(text), QColor(color), float(size), float(dx), float(dy)))
 
     def _overlay_target(self):
         frame = self.window.frame

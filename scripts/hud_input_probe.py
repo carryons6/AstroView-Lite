@@ -61,6 +61,8 @@ def register(context):
 
     def verify_track_link():
         tracker = context.service("moving_target")
+        if tracker.multi is not None:  # multi_target took over M: check the single track in its own mode
+            assert tracker.multi_active and tracker.set_multi(False)
         assert not tracker.positions and not tracker.settings["link_sep_picks"]
         panel.close()
         tracker.panel_action.trigger()
@@ -89,6 +91,38 @@ def register(context):
         assert dict(canvas.hud("sep_hud").rows)["X"] == f"{point.x + 1:.3f}"
         assert canvas.overlay("sep_centroid") == sep_marks
         result["sepTrackLink"] = {"qRecorded": True, "mUpdatedHud": True}
+        tracker.update_settings({"link_sep_picks": False})
+        tracker.new_track()
+
+    def verify_multi_target(tracker):
+        """In the multi-target mode M and a click start target T1 with its name drawn; Shift+M opens its panel."""
+        assert not tracker.targets and not tracker.on
+        tracker.mode_action.trigger()  # 多目标模式, as from the context menu
+        assert tracker.on and tracker.single.multi_active
+        window.activateWindow()
+        canvas.setFocus()
+        app.processEvents()
+        key(Qt.Key.Key_M, "m")
+        assert canvas.is_picking()
+        click(canvas.image_to_widget(QPointF(46.5, window.frame.height - 37.5)))
+        target, = tracker.targets
+        point = target.positions[window.frame.path]
+        assert target.name == "T1" and point.kind == "click", (target.name, point)
+        assert abs(point.x - 45.25) < 0.3 and abs(point.y - 36.75) < 0.3, (point.x, point.y)
+        labels = [s.text for s in canvas.overlay("multi_target") if hasattr(s, "text")]
+        assert labels == (["T1"] if tracker.labels_supported else []), labels
+        rects = dict(canvas.hud_rects())
+        assert "multi_target" in rects and "moving_target" not in rects, list(rects)
+        assert point.sep["method"] == "extract" and point.sep["flux"] > 0, point.sep
+        assert canvas.grab().save(str(evidence / "multi-target.png"))
+        key(Qt.Key.Key_M, "M", Qt.KeyboardModifier.ShiftModifier)
+        assert tracker.panel is not None and tracker.panel.isVisible()
+        assert tracker.panel.target_table.rowCount() == 1
+        assert tracker.panel.table_model.COLUMNS[6] == "流量"
+        assert tracker.panel.grab().save(str(evidence / "multi-target-panel.png"))
+        tracker.panel.close()
+        result["multiTarget"] = {"x": point.x, "y": point.y, "flux": point.sep["flux"], "labels": labels,
+                                 "mKey": True, "panel": True}
 
     def after_edit():
         if api.last().params["detect_sigma"] != 2:
@@ -105,10 +139,14 @@ def register(context):
             manager = context.service("hud_manager")
         except LookupError:
             manager = None
+        try:  # likewise multi_target (0.3.2 bundles)
+            multi = context.service("multi_target")
+        except LookupError:
+            multi = None
         if manager is not None:
             top_texts = [a.text() for a in window.context_menu(QPoint(10, 10)).actions()]
             assert "HUD 管理" in top_texts and "SEP HUD" not in top_texts and "移动目标 HUD" not in top_texts, top_texts
-            assert {e.plugin_id for e in manager.entries()} == {"sep_hud", "moving_target"}
+            assert {e.plugin_id for e in manager.entries()} == {"sep_hud", "moving_target"}  # multi_target shares one
             key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
             assert manager.is_collapsed() and "sep_hud" not in dict(canvas.hud_rects())
             key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
@@ -121,6 +159,8 @@ def register(context):
             result["hudManager"] = {"entries": [e.plugin_id for e in manager.entries()], "folded": True,
                                     "collapseRestored": True, "qRestored": True}
         verify_track_link()
+        if multi is not None:
+            verify_multi_target(multi)
         result["ok"] = True
         finish()
 

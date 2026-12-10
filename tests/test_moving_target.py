@@ -418,6 +418,8 @@ class TrackerTests(unittest.TestCase):
         self.host.load([EXAMPLES])
         self.assertIn("moving_target", self.host.loaded(), self.host.get("moving_target").error)
         self.tracker = self.host.service("moving_target")
+        if self.tracker.multi is not None:  # multi_target is in plugin-examples too: test the single track
+            self.assertTrue(self.tracker.set_multi(False))
 
     def tearDown(self):
         if self.tracker.panel is not None:
@@ -913,6 +915,45 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(first[:4], ["1", str(frames[0]), "单击", "是"])
         self.assertEqual(first[6], "TMID")
         self.assertEqual(lines[4].split(",")[2], "预测")
+
+    def test_sep_values_columns_and_txt_export(self):
+        truth = write_sequence(self.dir / "seq", count=5)
+        frames = list(truth)
+        self.open(self.dir / "seq")
+        self.mark_near(truth, frames[0])
+        self.mark_near(truth, frames[2])
+        self.tracker.track_all()
+        clicked, found = self.tracker.positions[frames[0]].sep, self.tracker.positions[frames[1]].sep
+        self.assertEqual((clicked["method"], found["method"]), ("extract", "winpos"))
+        self.assertIsNotNone(clicked["a"])
+        self.assertIsNone(found["fwhm"])
+        self.assertGreater(found["snr"], 10)
+        self.go(frames[0])
+        self.assertIn(" · SNR ", dict(self.tracker.hud_rows())["流量"])
+        self.tracker.open_panel()
+        model = self.tracker.panel.table_model
+        self.assertEqual(model.index(0, 6).data(), f"{clicked['flux']:.5g}")
+        self.assertEqual(model.index(1, 8).data(), "—")
+        self.assertIsNotNone(model.index(1, 7).data())
+        self.assertFalse(self.tracker.panel.mode_button.isHidden())  # multi_target is installed
+        csv = self.tracker.csv_text().splitlines()
+        self.assertEqual(csv[0].split(",")[15:18], ["检测方式", "流量", "流量误差"])
+        self.assertEqual(csv[1].split(",")[15], "提取")
+        txt = self.tracker.txt_text()
+        self.assertTrue(txt.isascii())
+        self.assertIn("# track: model auto->linear, 5 positions in the fit", txt)
+        from astropy.io import ascii as astropy_ascii
+        table = astropy_ascii.read(txt, format="commented_header")
+        self.assertEqual(len(table), len(frames))
+        self.assertEqual(list(table["method"]), ["extract", "winpos", "extract", "winpos", "winpos"])
+        self.assertEqual(list(table["time_source"][:1]), ["DATE-OBS+EXPTIME/2"])
+        self.assertTrue(np.isnan(table["fwhm_px"][1]))
+        self.host.save_dialog = lambda caption, suggested, file_filter: str(self.dir / "track.TXT")
+        written = self.tracker.export_csv()  # the old name exports TXT too, by the extension
+
+        def without_time(text):
+            return [line for line in text.splitlines() if not line.startswith("# AstroView Lite")]
+        self.assertEqual(without_time(written.read_text(encoding="utf-8")), without_time(txt))
 
     def test_register_needs_new_host_and_centroid(self):
         context = mock.Mock(spec=["hud", "on_frame_changed", "service"])

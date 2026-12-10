@@ -1,7 +1,7 @@
 {
   "id": "moving_target",
   "name": "移动目标",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "api_version": 1,
   "module": "moving_target",
   "requires": ["sep_centroid"],
@@ -9,5 +9,5 @@
     "label": "移动目标 HUD",
     "action": "hud"
   },
-  "description": "按 M 标记移动目标并同步 SEP 测量结果。按 Shift+M 打开面板，可开启“SEP 测量加入轨迹”，用 Q 单击取点。按曝光中点拟合、预测轨迹，支持自动检测和抗差拟合。"
+  "description": "按 M 标记移动目标并同步 SEP 测量结果。按 Shift+M 打开面板，可开启“SEP 测量加入轨迹”，用 Q 单击取点。按曝光中点拟合、预测轨迹，支持自动检测和抗差拟合，记录 SEP 流量等测量值，可导出 CSV 或 TXT。安装多目标轨迹插件后，M、Shift+M 和 HUD 改为多目标，可切换回单目标。"
 }

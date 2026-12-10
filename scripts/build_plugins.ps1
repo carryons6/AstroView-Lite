@@ -52,7 +52,7 @@ try {
     $version = $versionMatch.Matches[0].Groups[1].Value
     $zip = Join-Path $artifacts "AstroViewLite-$version-win64-plugins.zip"
     $entries = [ordered]@{}
-    foreach ($id in @('png_export', 'sep_base', 'sep_centroid', 'sep_hud', 'moving_target', 'observatory_sites', 'hud_manager')) {
+    foreach ($id in @('png_export', 'sep_base', 'sep_centroid', 'sep_hud', 'moving_target', 'observatory_sites', 'hud_manager', 'multi_target')) {
         foreach ($name in @('plugin.json', "$id.py")) {
             $entries["$id/$name"] = Join-Path $PluginSource "$id\$name"
         }

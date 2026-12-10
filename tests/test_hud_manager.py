@@ -338,12 +338,14 @@ class HudManagerReleaseIntegrationTests(unittest.TestCase):
         self.host.load([EXAMPLES])
 
     def test_release_bundle_folds_sep_hud_and_moving_target_hud(self):
-        expected = {"hud_manager", "moving_target", "observatory_sites", "png_export",
+        expected = {"hud_manager", "moving_target", "multi_target", "observatory_sites", "png_export",
                     "sep_base", "sep_centroid", "sep_hud"}
         self.assertTrue(expected.issubset(set(self.host.loaded())))
 
         manager = self.host.service("hud_manager")
+        # multi_target takes over 移动目标 HUD instead of adding its own entry; test the single track here.
         self.assertEqual({e.plugin_id for e in manager.entries()}, {"sep_hud", "moving_target"})
+        self.assertTrue(self.host.service("moving_target").set_multi(False))
 
         # Top-level context menu folds SEP HUD and 移动目标 HUD, keeps non-HUD actions.
         top_texts = [a.text() for a in self.window.context_menu(QPoint(10, 10)).actions() if not a.isSeparator()]
@@ -354,6 +356,8 @@ class HudManagerReleaseIntegrationTests(unittest.TestCase):
         self.assertIn("导出显示图像…", top_texts)
         self.assertNotIn("SEP HUD", top_texts)
         self.assertNotIn("移动目标 HUD", top_texts)
+        self.assertIn("多目标模式", top_texts)
+        self.assertNotIn("标记新目标", top_texts)  # only in the multi-target mode
         self.assertNotIn("暂收全部 HUD", top_texts)
 
         # Submenu contains SEP HUD (unchecked by default) and 移动目标 HUD (checked by default).
@@ -364,6 +368,7 @@ class HudManagerReleaseIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(mt_item)
         self.assertFalse(sep_item.isChecked())
         self.assertTrue(mt_item.isChecked())
+        self.assertIsNone(_menu_action(manager.menu, "多目标 HUD"))
 
         # Open a synthetic star FITS, mark moving target, enable SEP HUD, then collapse & expand both.
         yy, xx = np.mgrid[0:100, 0:100]

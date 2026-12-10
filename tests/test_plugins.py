@@ -507,6 +507,34 @@ class ImageAccessTests(unittest.TestCase):
         self.open(self.dir / "img.fits")
         self.assertEqual(self.canvas.overlay("probe"), [circle, cross, line])
 
+    def test_text_labels(self):
+        from astroview_lite.canvas import OverlayText
+        with self.assertRaises(RuntimeError):
+            self.probe.ctx.overlay().add_text(1, 1, "T1")
+        self.open_fits(np.zeros((30, 40), np.float32))
+        overlay = self.probe.ctx.overlay()
+        overlay.add_text(10, 5, "T1\nlong", "#00ff00", size=14, offset=(4, 0))
+        overlay.add_text(3, 4, "B")
+        first, second = self.canvas.overlay("probe")
+        self.assertEqual(first, OverlayText(10.5, 24.5, "T1 long", first.color, 14.0, 4.0, 0.0))
+        self.assertEqual(first.color.name(), "#00ff00")
+        self.assertEqual((second.text, second.size, second.dx, second.dy), ("B", 0.0, 6.0, -6.0))
+        for bad, error in (("", ValueError), (" \n", ValueError)):
+            with self.assertRaises(error):
+                overlay.add_text(1, 1, bad)
+        with self.assertRaises(TypeError):
+            overlay.add_text(1, 1, "x", offset=(1, 2, 3))
+        self.assertEqual(overlay.count(), 2)
+        self.canvas.set_overlay("probe", [first])
+        image = self.canvas.grab().toImage()
+        anchor = self.at(10.5, 24.5)
+        greens = [image.pixelColor(round(anchor.x()) + dx, round(anchor.y()) + dy)
+                  for dx in range(4, 40) for dy in range(-8, 9)]
+        self.assertTrue(any(c.green() > 200 and c.red() < 80 for c in greens))  # the text, in its colour
+        self.assertTrue(any(c.green() < 30 and c.red() < 30 for c in greens))  # and its outline
+        left = [image.pixelColor(round(anchor.x()) - dx, round(anchor.y())) for dx in range(3, 12)]
+        self.assertFalse(any(c.green() > 200 for c in left))  # nothing before the offset
+
     def test_file_list_and_showing_a_file(self):
         folder = self.dir / "seq"
         folder.mkdir()
