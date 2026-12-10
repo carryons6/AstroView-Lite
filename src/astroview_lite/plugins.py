@@ -31,7 +31,7 @@ import sys
 from typing import Any, Callable, Iterator
 import uuid
 
-from PySide6.QtCore import QLockFile, QObject, QPointF, QSettings, QStandardPaths, QTimer, Signal
+from PySide6.QtCore import QLockFile, QObject, QPointF, QProcess, QSettings, QStandardPaths, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence
 from PySide6.QtWidgets import QMenu
 
@@ -305,6 +305,28 @@ def finish_uninstalls(directory: Path) -> None:
         log.warning("could not finish plugin uninstalls in %s: %s", directory, exc)
 
 
+def launch_command(path: Path) -> tuple[str, list[str]]:
+    """The program and arguments that open ``path`` in a new window of this viewer, with its plugins.
+
+    The portable build runs its executable again; a source run starts the
+    package with the same Python (pythonw on Windows, so no console appears).
+    """
+    if getattr(sys, "frozen", False):
+        return sys.executable, ["--new-window", str(path)]
+    python = Path(sys.executable)
+    windowed = python.with_name("pythonw.exe")
+    if os.name == "nt" and windowed.is_file():
+        python = windowed
+    source = Path(__file__).resolve().parents[1]
+    code = f"import sys; sys.path.insert(0, {str(source)!r}); from astroview_lite.app import main; sys.exit(main())"
+    return str(python), ["-c", code, "--new-window", str(path)]
+
+
+def _start_detached(program: str, arguments: list[str]) -> bool:
+    started, _pid = QProcess.startDetached(program, arguments)
+    return bool(started)
+
+
 def _import(info: PluginInfo):
     name = MODULE_PREFIX + info.id
     package = info.folder / info.module / "__init__.py"
@@ -358,6 +380,7 @@ class PluginHost(QObject):
         self.shortcuts_action: QAction | None = None
         # Replaceable for tests and the packaged smoke test.
         self.save_dialog: Callable[[str, str, str], str] = self._file_dialog
+        self.launcher: Callable[[str, list[str]], bool] = _start_detached  # replaceable in tests
         self._pick: tuple[PluginInfo, Callable[[float, float], None]] | None = None
         # Shapes per frame (path, HDU, plane, size), then per plugin; kept for the whole session.
         self._overlays: dict[tuple, dict[str, list[OverlayShape]]] = {}
@@ -658,6 +681,12 @@ class PluginHost(QObject):
 
     def show_file(self, path: Path) -> bool:
         return self.window.show_file(path)
+
+    def open_window(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        program, arguments = launch_command(path)
+        return bool(self.launcher(program, arguments))
 
     def ask_save_path(self, caption: str, suggested: Path, file_filter: str) -> Path | None:
         chosen = self.save_dialog(caption, str(suggested), file_filter)

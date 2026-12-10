@@ -124,6 +124,38 @@ def register(context):
         result["multiTarget"] = {"x": point.x, "y": point.y, "flux": point.sep["flux"], "labels": labels,
                                  "mKey": True, "panel": True}
 
+    def verify_image_stack(tool):
+        """A opens the panel; stacking the image with itself gives the image back by every method, written to a
+        temporary FITS that the frozen viewer would open with itself and --new-window."""
+        import sys
+        import numpy as np
+        from astropy.io import fits
+        from astroview_lite.plugins import launch_command
+        window.activateWindow()
+        canvas.setFocus()
+        app.processEvents()
+        key(Qt.Key.Key_A, "a")
+        panel = tool.panel
+        assert panel is not None and panel.isVisible()
+        assert "hud-star.fits" in panel.where_label.text(), panel.where_label.text()
+        assert panel.grab().save(str(evidence / "image-stack-panel.png"))
+        panel.close()
+        path, opened = window.frame.path, []
+        tool.opener = lambda target: opened.append(target) or True
+        image = fits.getdata(path).astype(np.float32)
+        methods = {}
+        for method in ("mean", "median", "clipped"):
+            tool.update_settings({"method": method})
+            stacked = tool.stack([path, path], f"acceptance-{method}")
+            assert stacked is not None and np.allclose(stacked.data, image), method
+            with fits.open(opened[-1]) as hdul:
+                assert hdul[0].header["NCOMBINE"] == 2 and np.allclose(hdul[0].data, image)
+            methods[method] = opened[-1].name
+            opened[-1].unlink()
+        program, arguments = launch_command(path)
+        assert program == sys.executable and arguments == ["--new-window", str(path)], (program, arguments)
+        result["imageStack"] = {"methods": methods, "panel": True, "launch": arguments[0]}
+
     def after_edit():
         if api.last().params["detect_sigma"] != 2:
             later(after_edit)
@@ -143,6 +175,10 @@ def register(context):
             multi = context.service("multi_target")
         except LookupError:
             multi = None
+        try:  # and image_stack (0.3.3 bundles)
+            stacker = context.service("image_stack")
+        except LookupError:
+            stacker = None
         if manager is not None:
             top_texts = [a.text() for a in window.context_menu(QPoint(10, 10)).actions()]
             assert "HUD 管理" in top_texts and "SEP HUD" not in top_texts and "移动目标 HUD" not in top_texts, top_texts
@@ -161,6 +197,8 @@ def register(context):
         verify_track_link()
         if multi is not None:
             verify_multi_target(multi)
+        if stacker is not None:
+            verify_image_stack(stacker)
         result["ok"] = True
         finish()
 

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import sys
 import textwrap
 import unittest
 from unittest import mock
@@ -534,6 +535,33 @@ class ImageAccessTests(unittest.TestCase):
         self.assertTrue(any(c.green() < 30 and c.red() < 30 for c in greens))  # and its outline
         left = [image.pixelColor(round(anchor.x()) - dx, round(anchor.y())) for dx in range(3, 12)]
         self.assertFalse(any(c.green() > 200 for c in left))  # nothing before the offset
+
+    def test_open_window_starts_another_viewer_with_the_image(self):
+        import subprocess
+        from unittest import mock
+        from astroview_lite import plugins as plugins_module
+        path = self.open_fits(np.zeros((4, 5), np.float32))
+        started = []
+        self.host.launcher = lambda program, arguments: started.append((program, arguments)) or True
+        self.assertTrue(self.probe.ctx.open_window(path))
+        (program, arguments), = started
+        self.assertEqual(arguments[-2:], ["--new-window", str(path)])
+        # A source run: the same Python runs the package from this checkout and hands it the arguments.
+        self.assertEqual(Path(program).parent, Path(sys.executable).parent)
+        script = arguments[0:2]
+        self.assertEqual(script[0], "-c")
+        probe = subprocess.run([sys.executable, "-c", script[1].replace("sys.exit(main())", "print(main.__module__)")],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(probe.stdout.strip(), "astroview_lite.app", probe.stderr)
+        # The portable build runs its executable again.
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", r"C:\app\AstroViewLite.exe"):
+            self.assertEqual(plugins_module.launch_command(path),
+                             (r"C:\app\AstroViewLite.exe", ["--new-window", str(path)]))
+        self.assertFalse(self.probe.ctx.open_window(self.dir / "missing.fits"))
+        self.host.launcher = lambda program, arguments: False
+        self.assertFalse(self.probe.ctx.open_window(path))
+        self.assertEqual(len(started), 1)
 
     def test_file_list_and_showing_a_file(self):
         folder = self.dir / "seq"

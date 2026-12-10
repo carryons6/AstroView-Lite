@@ -28,7 +28,8 @@ AstroView Lite 0.3.0: :meth:`PluginContext.files`, :meth:`PluginContext.on_files
 :meth:`PluginContext.set_action_in_context_menu`, :meth:`PluginContext.hud_plugins`,
 :meth:`PluginContext.set_hud_visible`, :meth:`PluginContext.huds_collapsed`,
 :meth:`PluginContext.set_huds_collapsed` and :meth:`PluginContext.on_plugins_changed`.
-AstroView Lite 0.3.2: :meth:`Overlay.add_text`.
+AstroView Lite 0.3.2: :meth:`Overlay.add_text`. AstroView Lite 0.3.3:
+:meth:`PluginContext.open_window`.
 The plugin API version stays 1; a plugin that needs them checks
 ``hasattr(context, "files")`` (or ``"hud"``, ``"hud_plugins"``, or
 ``hasattr(context.overlay(), "add_text")``) and declines to start, or does
@@ -391,6 +392,17 @@ class PluginContext:
         appears after the call returns, when :meth:`on_frame_changed` fires.
         """
         return self._host.show_file(Path(path))
+
+    # ------------------------------------------- experimental (0.3.3)
+    def open_window(self, path: Path | str) -> bool:
+        """Open the image ``path`` in a new viewer window, as ``--new-window`` does.
+
+        The window belongs to a second viewer process with the same plugins and
+        settings; it stays open when this one closes, and the file must stay
+        until it has loaded. False when ``path`` does not exist or the process
+        could not be started. Experimental extension of API 1 (AstroView Lite 0.3.3).
+        """
+        return self._host.open_window(Path(path))
 
     # ------------------------------------------- experimental (0.3.1)
     def hud_plugins(self) -> list[HudEntry]:

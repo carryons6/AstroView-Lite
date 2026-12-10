@@ -423,7 +423,7 @@ class MissingSepTests(unittest.TestCase):
         self.assertIn("找不到 SEP", host.get("sep_base").error)
         self.assertEqual(host.get("sep_centroid").status, "failed")
         self.assertIn("依赖插件 sep_base 未能加载", host.get("sep_centroid").error)
-        self.assertCountEqual(host.loaded(), ["hud_manager", "observatory_sites", "png_export"])
+        self.assertCountEqual(host.loaded(), ["hud_manager", "image_stack", "observatory_sites", "png_export"])
 
 
 if __name__ == "__main__":

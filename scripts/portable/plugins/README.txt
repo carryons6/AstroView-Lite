@@ -13,6 +13,8 @@ SEP HUD。按 Shift+M 打开移动目标面板，勾选“SEP 测量加入轨迹
 同时跟踪多个移动目标须安装 multi_target（需要 moving_target 1.4.0 及 sep_centroid 1.5.0；
 图上的目标名称需要 AstroView Lite 0.3.2 或更新）。安装后 M、Shift+M 和移动目标 HUD 默认作用于多个目标，
 在右键菜单取消“多目标模式”或在面板中点“切换到单目标”即回到单目标，当前目标随之带过去。
+叠加序列中的多帧须安装 image_stack（需要 AstroView Lite 0.3.3 或更新）：按 A 打开面板，选择帧数和范围后叠加，
+结果在新窗口打开，可导出为 FITS。
 安装 hud_manager（需要 AstroView Lite 0.3.1 或更新）可将所有声明为
 HUD 的插件集中收纳到右键“HUD 管理”子菜单，并按 Shift+W 暂收或展开画布上的全部 HUD。需要移除时，
 在管理页选中插件并点击“卸载…”；正在运行的插件在关闭所有 AstroView Lite 窗口、重新打开

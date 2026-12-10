@@ -7,8 +7,8 @@
    deployment and starts a normal instance; it claims the single-instance name.
 2. A normal launch with --new-window loads every plugin in the bundle. The
    bundle must contain the six core plugins; optional ones (hud_manager, 0.3.1+;
-   multi_target, 0.3.2+) add their own actions and checks, so 0.3.0, 0.3.1 and
-   0.3.2 bundles all pass.
+   multi_target, 0.3.2+; image_stack, 0.3.3+) add their own actions and checks,
+   so 0.3.0 to 0.3.3 bundles all pass.
 3. With the normal instance running, --safe-mode opens its own window, shows the
    image and loads no plugin.
 4. A plain second launch still hands its file to the running instance.
@@ -44,7 +44,8 @@ CORE_PLUGINS = {"png_export", "sep_base", "sep_centroid", "sep_hud", "moving_tar
 CORE_ACTIONS = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…",
                 "标记移动目标", "移动目标面板…", "移动目标 HUD"}
 OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"},
-                    "multi_target": {"标记新目标", "多目标模式"}}
+                    "multi_target": {"标记新目标", "多目标模式"},
+                    "image_stack": {"图像叠加…"}}
 
 
 def run(exe: Path, args: list[str], env: dict, timeout: float = 90) -> tuple[int, float]:
@@ -57,7 +58,7 @@ def read(report: Path) -> dict | None:
     return json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
 
 
-def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False):
+def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False, image_stack=False):
     """Drive the released plugins through Qt; compare their measurements to the checkout.
 
     With ``hud_manager`` or ``multi_target`` the bundle ships it, so the probe must also have checked it.
@@ -90,6 +91,8 @@ def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False
         return {"ok": False, "exit": code, "probe": record, "error": "hud_manager is bundled but was not checked"}
     if multi_target and not record.get("multiTarget"):
         return {"ok": False, "exit": code, "probe": record, "error": "multi_target is bundled but was not checked"}
+    if image_stack and not record.get("imageStack"):
+        return {"ok": False, "exit": code, "probe": record, "error": "image_stack is bundled but was not checked"}
     path = ROOT / "plugin-examples/sep_centroid/sep_centroid.py"
     spec = importlib.util.spec_from_file_location("hud_source_reference", path)
     core = importlib.util.module_from_spec(spec)
@@ -184,7 +187,8 @@ def main() -> int:
             result["forwarded"] = {"exit": code, "seconds": round(seconds, 2), "reportWritten": report.exists()}
             result["hudMeasurement"] = verify_hud(exe, folder, env, (args.evidence or (folder/"screens")).resolve(),
                                                   hud_manager="hud_manager" in bundled,
-                                                  multi_target="multi_target" in bundled)
+                                                  multi_target="multi_target" in bundled,
+                                                  image_stack="image_stack" in bundled)
         finally:
             if primary is not None and primary.poll() is None:
                 primary.terminate()

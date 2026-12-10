@@ -1,4 +1,4 @@
-# AstroView Lite 0.3.2
+# AstroView Lite 0.3.3
 
 只用来看图的 FITS / 图像查看器。打开、缩放、平移、翻看，不做测光、找星和项目管理。
 
@@ -6,7 +6,7 @@
 
 ### 便携版（Windows，无需安装 Python）
 
-解压 `AstroViewLite-0.3.2-win64-portable.zip`，双击 `AstroViewLite\AstroViewLite.exe`。不写安装信息，整个文件夹可以移动、拷到 U 盘或别的电脑上使用；`_internal` 文件夹必须留在 exe 旁边。
+解压 `AstroViewLite-0.3.3-win64-portable.zip`，双击 `AstroViewLite\AstroViewLite.exe`。不写安装信息，整个文件夹可以移动、拷到 U 盘或别的电脑上使用；`_internal` 文件夹必须留在 exe 旁边。
 
 设置（最近打开、上次目录、拉伸/范围/反色、窗口位置）保存在 exe 旁的 `AstroViewLite.ini`，随文件夹一起带走；删除它即恢复默认。文件夹不可写时（例如放在 `C:\Program Files` 下）改存注册表 `HKCU\Software\AstroView`。
 
@@ -156,12 +156,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
     - 在真实目标的轨迹中放入两个错误位置（另一个目标的源、偏 6 px 的空天区），再次跟踪时两者都被移除，并重新找到正确位置，离真值 0.05、0.13 px。
     - 在交会帧和空白处用 `Q` 测量，均未加入。
 
+- `image_stack`（图像叠加，需要主程序 0.3.3 或更新，不依赖 SEP）：按 `A` 或右键“图像叠加…”打开面板，把序列中按时间连续的多帧叠加成一张图，结果在新的软件窗口中打开，可命名并导出为 FITS。只适用于 FITS 图像。
+  - **时间顺序**　面板写明当前帧在按曝光时刻排序的序列中是第几帧、之前和之后各有多少帧。装有 `moving_target` 时用它的曝光中点规则和“曝光时刻”设置（例如 `DATE-MOD = MIDDLE`），否则用 `DATE-OBS`；有一帧取不到时刻，或那里选了“等间隔”，就按文件顺序排列并说明原因。头信息读一次后缓存。第一次读上千个文件时显示进度，可以停止（停止后按文件顺序，下次打开面板时接着读）；冷盘上每个文件约 5 ms。
+  - **范围**　默认从当前帧往后叠加 50 帧（含当前帧）。也可以选“到当前帧为止往前”“以当前帧为中心”，或直接改起止帧（变为“自定义”，翻帧时不再跟着移动）。帧数不够时自动缩小并写明原因，例如“当前帧之后只有 30 帧，只能叠加 31 帧”。面板显示将叠加的起止时刻和时间跨度。
+  - **方法**　默认“平均”：每个像素的总和除以帧数，数值与单帧相当，不会因叠加而变得很大；某帧该像素为 NaN 时只除以有效帧数。另有“中值”和“σ 截断平均”：去掉宇宙线、热像素和移动目标的拖影。截断平均先用中位绝对偏差找出明显的异常值，再用其余值的标准差确定阈值（默认 3σ），帧数越多越可靠（5 帧以下作用有限）。各帧都取当前的 HDU 和平面；尺寸不同或读不出的帧跳过并列出。各帧不做对齐，适合固定指向的序列。
+  - **内存与速度**　平均逐帧累加，不受帧数限制。中值和截断平均按行分块读取，同时占用约 512 MB 以内。实测姚安 `1208/J/OBJ21`（640×512，50 帧）：平均 0.3 s，中值 1.2 s，截断平均 1.9 s；与 numpy 逐像素计算一致；单帧时间噪声 32 ADU，25 帧平均为 6.7 ADU（√N 预期 6.4）；单帧 6900 ADU 的移动目标在平均图上留下约 230 ADU 的拖影，中值和截断平均后只剩约 30 ADU。
+  - **新窗口**　叠加完成后，结果写入系统临时文件夹 `AstroViewLite-stack`（超过一天的旧文件在启动时清除），并另开一个软件窗口显示，带全部插件，可以继续测量；关闭任一窗口不影响另一个。文件名取面板中的“名称”，默认为 `stack_第一帧文件名_帧数`。
+  - **导出**　“导出 FITS…”默认保存到原图所在文件夹，文件名取“名称”。结果为 32 位浮点，头信息以第一帧为模板，`NCOMBINE` 为帧数，`STACKMTD` 为方法（截断平均另有 `STACKSIG`），`DATE-OBS`/`DATE-BEG` 为第一帧曝光开始，`DATE-END` 为最后一帧曝光结束，`DATE-AVG` 为各帧曝光中点的平均，`EXPTIME` 为平均曝光时长，`EXPTOTAL` 为总曝光时长，`HISTORY` 列出每个源文件；`DATE-MOD`、`TIME-OBS` 等与叠加图不符的关键字去掉。
+
 - `observatory_sites`（观测站站址）：为其他插件提供只读站址目录。姚安测站的经度 101.18167°E、纬度 25.52694°N、海拔 2015 m 来自 `D:\JHGI` 中 `YaoAn-01` FITS 头的 `LONGITUD`、`LATITUDE` 和 `ALTITUDE`。
 - `hud_manager`（HUD 管理，需要主程序 0.3.1 或更新）：将所有在 `plugin.json` 中声明了 `"hud"` 的插件（当前包括 `sep_hud` 1.1.0 与 `moving_target` 1.4.0，以及任何新开发的 HUD 插件；`multi_target` 共用“移动目标 HUD”这一项）集中收纳进右键菜单的 **HUD 管理** 子菜单。各插件原有的 HUD 开关项会从一级右键菜单收纳到该子菜单内，同时保留原有快捷键（如 `W`）并在“插件快捷键…”和 `F1` 帮助中照常显示；非 HUD 操作（如“SEP 参数…”、“标记移动目标”、“移动目标面板…”）仍留在一级右键菜单。子菜单提供逐项勾选、**全部显示**、**全部隐藏**，以及 **暂收全部 HUD**（默认 `Shift+W`，临时收起画布上所有 HUD 而不改动各项勾选状态；再次按 `Shift+W` 恢复，或在暂收时新开某项 HUD 自动展开）。
 
 插件的快捷键可以在右键菜单“插件快捷键…”中更改或清除，下次启动仍然有效。
 
-插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。0.3.0 新增文件列表与跳帧（`files()`、`show_file()`）以及十字、折线和虚线圆叠加。支持 `on_files_changed()` 的主程序还会通知插件文件列表已就绪或已变更。0.3.1 新增清单 `"hud"` 声明（`true` 或 `{"label": "...", "action": "..."}`）、右键子菜单（`add_menu()`）、菜单收纳（`in_context_menu` 与 `set_action_in_context_menu()`）、HUD 列表与统一控制（`hud_plugins()`、`set_hud_visible()`、`huds_collapsed()`、`set_huds_collapsed()`）以及插件变更通知（`on_plugins_changed()`）。0.3.2 新增文字标签叠加（`Overlay.add_text()`，带黑色描边，偏移按屏幕像素计）。便携版中插件可以使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块，其他库须由插件自带，编译模块须与程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。插件可在 `plugin.json` 的 `requires` 中列出它依赖的插件，依赖缺失或加载失败时它也不加载。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
+插件接口（`astroview_lite.plugin_api`，API 1）仍是实验版本，可能变化。0.3.0 新增文件列表与跳帧（`files()`、`show_file()`）以及十字、折线和虚线圆叠加。支持 `on_files_changed()` 的主程序还会通知插件文件列表已就绪或已变更。0.3.1 新增清单 `"hud"` 声明（`true` 或 `{"label": "...", "action": "..."}`）、右键子菜单（`add_menu()`）、菜单收纳（`in_context_menu` 与 `set_action_in_context_menu()`）、HUD 列表与统一控制（`hud_plugins()`、`set_hud_visible()`、`huds_collapsed()`、`set_huds_collapsed()`）以及插件变更通知（`on_plugins_changed()`）。0.3.2 新增文字标签叠加（`Overlay.add_text()`，带黑色描边，偏移按屏幕像素计）。0.3.3 新增 `open_window(path)`：像 `--new-window` 一样另开一个带插件的软件窗口打开图像。便携版中插件可以使用程序自带的 NumPy、Astropy、PySide6（QtCore/QtGui/QtWidgets/QtNetwork）和已收录的标准库模块，其他库须由插件自带，编译模块须与程序匹配（CPython 3.12、64 位 Windows、NumPy 2）。插件可在 `plugin.json` 的 `requires` 中列出它依赖的插件，依赖缺失或加载失败时它也不加载。插件与程序同进程运行，拥有与你相同的权限，只放入来源可信的插件。
 
 声明为 HUD 的插件无需依赖 `hud_manager`，只需在 `plugin.json` 中加入 `"hud": true`（仅调用 `context.hud()` 即可由 `hud_manager` 统一开关并记住状态），或在带有自有开关动作时写成 `"hud": {"label": "显示名", "action": "动作的 name"}`。未安装 `hud_manager` 时插件仍照常独立运行。
 

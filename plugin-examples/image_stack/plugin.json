@@ -1,0 +1,8 @@
+{
+  "id": "image_stack",
+  "name": "图像叠加",
+  "version": "1.0.0",
+  "api_version": 1,
+  "module": "image_stack",
+  "description": "按 A 打开叠加面板：按曝光时刻排序，显示当前帧之前、之后各有多少帧，选择帧数和范围（默认从当前帧往后 50 帧），按平均（除以帧数）、中值或 σ 截断平均叠加，结果在新窗口打开，可命名并导出为 FITS。需要 AstroView Lite 0.3.3 或更新。"
+}
