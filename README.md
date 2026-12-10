@@ -1,4 +1,4 @@
-# AstroView Lite 0.3.3
+# AstroView Lite 0.3.4
 
 只用来看图的 FITS / 图像查看器。打开、缩放、平移、翻看，不做测光、找星和项目管理。
 
@@ -6,7 +6,7 @@
 
 ### 便携版（Windows，无需安装 Python）
 
-解压 `AstroViewLite-0.3.3-win64-portable.zip`，双击 `AstroViewLite\AstroViewLite.exe`。不写安装信息，整个文件夹可以移动、拷到 U 盘或别的电脑上使用；`_internal` 文件夹必须留在 exe 旁边。
+解压 `AstroViewLite-0.3.4-win64-portable.zip`，双击 `AstroViewLite\AstroViewLite.exe`。不写安装信息，整个文件夹可以移动、拷到 U 盘或别的电脑上使用；`_internal` 文件夹必须留在 exe 旁边。
 
 设置（最近打开、上次目录、拉伸/范围/反色、窗口位置）保存在 exe 旁的 `AstroViewLite.ini`，随文件夹一起带走；删除它即恢复默认。文件夹不可写时（例如放在 `C:\Program Files` 下）改存注册表 `HKCU\Software\AstroView`。
 
@@ -95,7 +95,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
 
 **插件包固定放在桌面 `AVL` 文件夹。** 每次有插件更新，打包脚本将完整的 `AstroViewLite-<主程序版本>-win64-plugins.zip` 放入 `%USERPROFILE%\Desktop\AVL\`。在“插件…”中选择“导入 ZIP”，直接打开这里的压缩包。同一主程序版本的插件更新会替换同名 ZIP。
 
-- **导入 ZIP**　选择单独下载的 `AstroViewLite-<版本>-win64-plugins.zip`，可一次安装并加载包内插件。
+- **导入 ZIP**　选择单独下载的 `AstroViewLite-<版本>-win64-plugins.zip`，可一次安装并加载包内插件。管理器先检查包内的 `plugin.json`（每份上限 1 MiB）、API 版本和入口模块，通过后才解压插件目录。误选主程序便携包时，窗口会提示选择插件包。
 - **导入文件夹**　选择单个含 `plugin.json` 的插件文件夹，或选择解压后直接包含多个插件子目录的文件夹。管理页会显示每项的加载结果和缺少的依赖。
 - 导入成功后即可使用。便携版将插件保存在 exe 旁的 `plugins` 目录，下次启动自动加载。手动安装仍可将插件文件夹放到这里后重启。源码工作区的安装目录为项目下的 `plugins`，也可通过 `ASTROVIEW_LITE_PLUGINS` 指定额外的搜索目录。
 - 双击 `安全模式启动.bat` 或使用 `--safe-mode` 可独立开窗，跳过插件加载。

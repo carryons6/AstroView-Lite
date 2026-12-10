@@ -1,6 +1,6 @@
 """Acceptance check of the plugin pilot against the portable build (separate processes).
 
-  python scripts/plugin_acceptance.py --plugins-zip PATH [--exe PATH]
+  python scripts/plugin_acceptance.py --plugins-zip PATH [--exe PATH] [--portable-zip PATH]
 
 1. Creates a temporary portable deployment from the supplied executable and its
    _internal runtime. Installs the entire separate plugin ZIP in that
@@ -8,10 +8,12 @@
 2. A normal launch with --new-window loads every plugin in the bundle. The
    bundle must contain the six core plugins; optional ones (hud_manager, 0.3.1+;
    multi_target, 0.3.2+; image_stack, 0.3.3+) add their own actions and checks,
-   so 0.3.0 to 0.3.3 bundles all pass.
+   so older bundles can still be checked.
 3. With the normal instance running, --safe-mode opens its own window, shows the
    image and loads no plugin.
 4. A plain second launch still hands its file to the running instance.
+With --portable-zip, start with an empty plugin directory and use the frozen
+manager to reject the portable ZIP, then import the plugin ZIP in the same window.
 Windows are offscreen and the single-instance name is private to this run, so
 a viewer the user has open is not touched. Only the private deployment is
 removed afterwards. Prints a JSON report; exit code 0 when all pass.
@@ -56,6 +58,23 @@ def run(exe: Path, args: list[str], env: dict, timeout: float = 90) -> tuple[int
 
 def read(report: Path) -> dict | None:
     return json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
+
+
+def verify_import(exe, folder, env, portable, bundle, expected):
+    driver = folder / "import-drivers" / "import_probe"
+    driver.mkdir(parents=True)
+    (driver / "plugin.json").write_text('{"id":"import_probe","api_version":1}', encoding="utf-8")
+    shutil.copyfile(Path(__file__).with_name("plugin_import_probe.py"), driver / "import_probe.py")
+    report = folder / "import.json"
+    code, _ = run(exe, ["--new-window"], dict(env, ASTROVIEW_LITE_PLUGINS=str(driver.parent),
+                  ASTROVIEW_PROBE_PORTABLE=str(portable), ASTROVIEW_PROBE_BUNDLE=str(bundle),
+                  ASTROVIEW_PROBE_REPORT=str(report)))
+    record = read(report) or {}
+    record["exit"] = code
+    record["ok"] = (code == 0 and record.get("membersOpened") == 0 and record.get("pluginsUnchanged") is True
+                    and record.get("canRetry") is True and "-plugins.zip" in record.get("notice", "")
+                    and record.get("loaded") == sorted(expected))
+    return record
 
 
 def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False, image_stack=False):
@@ -122,6 +141,7 @@ def main() -> int:
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE)
     parser.add_argument("--plugins-zip", type=Path, required=True,
                         help="Standalone plugin ZIP produced by scripts/build_plugins.ps1")
+    parser.add_argument("--portable-zip", type=Path, help="Exercise rejection and retry through the frozen manager")
     parser.add_argument("--evidence", type=Path, help="Keep the frozen HUD/panel screenshots in this folder")
     args = parser.parse_args()
     original_exe = args.exe.resolve()
@@ -136,8 +156,9 @@ def main() -> int:
         exe = app_dir / original_exe.name
         shutil.copy2(original_exe, exe)
         shutil.copytree(source / "_internal", app_dir / "_internal")
-        install_package(plugins_zip, app_dir / "plugins", validate_install_manifest, {})
-        bundled = {info.id for info in discover([app_dir / "plugins"])}
+        reference = folder / "expected-plugins" if args.portable_zip else app_dir / "plugins"
+        install_package(plugins_zip, reference, validate_install_manifest, {})
+        bundled = {info.id for info in discover([reference])}
         result["bundledPlugins"] = sorted(bundled)
         name = f"AstroViewLiteAcceptance-{uuid.uuid4().hex}"
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", ASTROVIEW_LITE_INSTANCE=name,
@@ -152,6 +173,9 @@ def main() -> int:
         image = folder / "frame.fits"
         fits.PrimaryHDU(np.array([[0, 1], [2, 3]], dtype=np.float32)).writeto(image)
         try:
+            if args.portable_zip:
+                result["pluginManagerImport"] = verify_import(exe, folder, env, args.portable_zip.resolve(),
+                                                             plugins_zip, bundled)
             primary = subprocess.Popen([str(exe)], cwd=app_dir, env=env)
             result["primaryPid"] = primary.pid
             deadline = time.monotonic() + 30
@@ -195,6 +219,8 @@ def main() -> int:
                 primary.wait(10)
     checks = ["primaryStarted", "normalLoadsPlugin", "safeModeOwnWindow", "secondLaunchForwarded"]
     result["ok"] = all(result.get(k) for k in checks) and result["hudMeasurement"]["ok"]
+    if args.portable_zip:
+        result["ok"] = result["ok"] and result["pluginManagerImport"]["ok"]
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result["ok"] else 1
 

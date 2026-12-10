@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 
 LOG = logging.getLogger("astroview_lite.image_stack")
 TITLE = "图像叠加"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SETTINGS_KEY = "stack/v1"
 PANEL_POS_KEY = "panel_pos"
 
@@ -338,13 +338,13 @@ def _hdu_index(hdul, hdu: int | None) -> int:
 def _plane_index(shape: tuple, plane: int) -> tuple:
     """Leading indices of 2-D plane ``plane`` of an array of ``shape`` (planes counted as the viewer does)."""
     leading = shape[:-2]
-    if not leading:
-        return ()
-    count = int(np.prod(leading))
-    return tuple(int(i) for i in np.unravel_index(min(max(plane, 0), count - 1), leading))
+    count = math.prod(leading)
+    if not 0 <= plane < count:
+        raise ValueError(f"缺少第 {plane + 1} 个平面（共 {count} 个）")
+    return tuple(int(i) for i in np.unravel_index(plane, leading)) if leading else ()
 
 
-def frame_shape(path: Path, hdu: int | None) -> tuple[int, int]:
+def frame_shape(path: Path, hdu: int | None, plane: int = 0) -> tuple[int, int]:
     """(rows, columns) of the image of ``path`` without reading its pixels."""
     from astropy.io import fits
     with warnings.catch_warnings():
@@ -353,6 +353,7 @@ def frame_shape(path: Path, hdu: int | None) -> tuple[int, int]:
             shape = hdul[_hdu_index(hdul, hdu)].shape
     if len(shape) < 2:
         raise ValueError("该 HDU 没有图像")
+    _plane_index(shape, plane)
     return int(shape[-2]), int(shape[-1])
 
 
@@ -418,6 +419,11 @@ def clipped_mean(block: np.ndarray, sigma: float, rounds: int = CLIP_ROUNDS):
         return np.where(count > 0, total / np.maximum(count, 1), np.nan), count
 
 
+def _require_frames(used, skipped) -> None:
+    if len(used) < 2:
+        raise ValueError(f"只有 {len(used)} 帧可以叠加" + (f"（{skipped[0][1]}）" if skipped else ""))
+
+
 def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip: float = 3.0,
                  progress: Callable[[int, int, str], bool] | None = None,
                  budget: int = MEMORY_BUDGET) -> StackResult:
@@ -433,7 +439,7 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
     shape = None
     for path in paths:
         try:
-            size = frame_shape(path, hdu)
+            size = frame_shape(path, hdu, plane)
         except Exception as exc:
             skipped.append((path, f"无法读取：{exc}"))
             continue
@@ -443,8 +449,7 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
             skipped.append((path, f"尺寸 {size[1]}×{size[0]} 与 {shape[1]}×{shape[0]} 不同"))
             continue
         used.append(path)
-    if len(used) < 2:
-        raise ValueError(f"只有 {len(used)} 帧可以叠加" + (f"（{skipped[0][1]}）" if skipped else ""))
+    _require_frames(used, skipped)
     rows, columns = shape
 
     def report(done, total, text):
@@ -467,26 +472,34 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
             count += finite
             readable.append(path)
         used = readable
+        _require_frames(used, skipped)
         with np.errstate(invalid="ignore", divide="ignore"):
             result = np.where(count > 0, total / np.maximum(count, 1), np.nan)
     else:
         per_row = len(used) * columns * 4 * OVERHEAD[method]
         step = max(1, min(rows, budget // max(per_row, 1)))
-        blocks = list(range(0, rows, step))
+        bands = (rows + step - 1) // step
         result = np.empty(shape, dtype=np.float64)
         count = np.zeros(shape, dtype=np.int32)
-        done, work = 0, len(blocks) * len(used)
-        for start in blocks:
+        start = 0
+        while start < rows:
             stop = min(rows, start + step)
-            block = np.full((len(used), stop - start, columns), np.nan, dtype=np.float32)
+            block = np.empty((len(used), stop - start, columns), dtype=np.float32)
+            failed = {}
             for i, path in enumerate(used):
-                report(done, work, f"{path.name}（第 {start + 1}–{stop} 行）" if len(blocks) > 1 else path.name)
-                done += 1
+                report(start // step * len(used) + i, bands * len(used),
+                       f"{path.name}（第 {start + 1}–{stop} 行）" if bands > 1 else path.name)
                 try:
                     block[i] = read_rows(path, hdu, plane, slice(start, stop))
                 except Exception as exc:
-                    if not any(p == path for p, _ in skipped):
-                        skipped.append((path, f"无法读取：{exc}"))
+                    failed[path] = f"无法读取：{exc}"
+            if failed:
+                # Previously computed rows may include these frames. Recompute with the surviving inputs.
+                skipped.extend(failed.items())
+                used = [path for path in used if path not in failed]
+                _require_frames(used, skipped)
+                start = 0
+                continue
             if method == "median":
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
@@ -494,8 +507,7 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
                 count[start:stop] = np.isfinite(block).sum(axis=0)
             else:
                 result[start:stop], count[start:stop] = clipped_mean(block, clip)
-        failed = {p for p, _ in skipped}
-        used = [p for p in used if p not in failed]
+            start = stop
     report(1, 1, "")
     data = result.astype(np.float32)
     return StackResult(data, method, clip if method == "clipped" else None, used, skipped, hdu, plane,
@@ -549,12 +561,15 @@ def stack_header(result: StackResult, times: dict):
         header.add_history("Frame times unknown or relative: DATE-OBS is the first frame's")
     header.add_history(f"Stacked {n} frames ({METHOD_CODE[result.method]}) with AstroView Lite image_stack {VERSION}"
                        f" on {datetime.now():%Y-%m-%d %H:%M:%S}")
-    if result.hdu:
-        header.add_history(f"HDU {result.hdu}, plane {result.plane + 1} of each frame")
+    source_hdu = "first image HDU" if result.hdu is None else f"HDU {result.hdu}"
+    header.add_history(f"{source_hdu}, plane {result.plane + 1} of each frame")
+    # FITS commentary cards accept printable ASCII. Preserve Unicode names and
+    # diagnostic text as reversible escapes, including across long HISTORY cards.
     for path in result.used:
-        header.add_history(f"frame {path.name}")
+        header.add_history("frame " + json.dumps(path.name, ensure_ascii=True)[1:-1])
     for path, reason in result.skipped:
-        header.add_history(f"skipped {path.name}: {reason}"[:72])
+        text = f"skipped {path.name}: {reason}"
+        header.add_history(json.dumps(text, ensure_ascii=True)[1:-1])
     return header
 
 

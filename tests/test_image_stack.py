@@ -235,6 +235,57 @@ class StackingTests(unittest.TestCase):
             self.assertNotIn(gone, header)
         self.assertIn("Frame times unknown", "\n".join(header["HISTORY"]))
 
+    def test_missing_plane_skips_whole_frame_and_unicode_history_round_trips(self):
+        first = write(self.dir / "观测.fits", np.full((3, 4, 4), 10, np.float32))
+        second = write(self.dir / "valid.fits", np.full((3, 4, 4), 20, np.float32))
+        short = write(self.dir / "short.fits", np.full((1, 4, 4), 90, np.float32))
+        flat = write(self.dir / "flat.fits", np.full((2, 2), 90, np.float32))
+        result = st.stack_frames([flat, short, first, second], 0, 2)
+        self.assertEqual(result.used, [first, second])
+        self.assertTrue(all("缺少第 3 个平面" in reason for _, reason in result.skipped))
+        np.testing.assert_array_equal(result.data, np.full((4, 4), 15))
+        target = self.dir / "叠加.fits"
+        st.write_fits(target, result.data, st.stack_header(result, {}))
+        header = fits.getheader(target)
+        self.assertEqual(header["NCOMBINE"], 2)
+        history = "".join(header["HISTORY"])
+        self.assertIn("HDU 0, plane 3", history)
+        self.assertIn(r"frame \u89c2\u6d4b.fits", history)
+        self.assertIn("skipped short.fits", history)
+
+    def test_pixel_read_failure_excludes_frame_from_every_band(self):
+        paths = [write(self.dir / f"{value}.fits", np.full((4, 4), value, np.float32)) for value in (10, 20, 90)]
+        read_rows = st.read_rows
+
+        def partial_read(path, hdu, plane, rows):
+            if path == paths[-1] and rows.start == 1:
+                raise OSError("short read")
+            return read_rows(path, hdu, plane, rows)
+
+        with mock.patch.object(st, "read_rows", side_effect=partial_read):
+            for method in ("median", "clipped"):
+                with self.subTest(method=method):
+                    result = st.stack_frames(paths, 0, 0, method, budget=1)
+                    self.assertEqual(result.used, paths[:2])
+                    self.assertEqual([p for p, _ in result.skipped], paths[2:])
+                    self.assertEqual(result.coverage, (2, 2))
+                    np.testing.assert_array_equal(result.data, np.full((4, 4), 15))
+                    self.assertEqual(st.stack_header(result, {})["NCOMBINE"], 2)
+
+    def test_fewer_than_two_pixel_readable_frames_stops_all_methods(self):
+        paths = self.frames(2)
+        read_rows = st.read_rows
+        for survivors in (0, 1):
+            def read(path, *args):
+                if path in paths[survivors:]:
+                    raise OSError("short read")
+                return read_rows(path, *args)
+            with mock.patch.object(st, "read_rows", side_effect=read):
+                for method in ("mean", "median", "clipped"):
+                    with self.subTest(survivors=survivors, method=method), self.assertRaisesRegex(
+                            ValueError, f"只有 {survivors} 帧可以叠加"):
+                        st.stack_frames(paths, 0, 0, method)
+
     def test_old_stacks_are_cleaned_from_the_temporary_folder(self):
         with mock.patch.object(st.tempfile, "gettempdir", return_value=str(self.dir)):
             folder = st.temp_folder()

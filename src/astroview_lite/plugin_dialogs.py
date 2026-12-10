@@ -147,7 +147,7 @@ class PluginManagerDialog(QDialog):
         return box.clickedButton() is accept
 
     def choose_zip(self):
-        path, _ = QFileDialog.getOpenFileName(self, "导入插件 ZIP", "", "插件 ZIP (*.zip)")
+        path, _ = QFileDialog.getOpenFileName(self, "导入插件 ZIP（官方插件包以 -plugins.zip 结尾）", "", "插件 ZIP (*.zip)")
         self._import(path)
 
     def choose_folder(self):

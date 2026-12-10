@@ -37,9 +37,8 @@ from PySide6.QtWidgets import QMenu
 
 from .canvas import HudPanel, OverlayCircle, OverlayCross, OverlayLine, OverlayShape, OverlayText
 from .plugin_api import API_VERSION, DisplaySnapshot, FileSequence, FrameView, HudEntry, PluginContext
-from .plugin_import import PluginImportError, install_package
+from .plugin_import import MANIFEST, PluginImportError, install_package, read_manifest_bytes
 
-MANIFEST = "plugin.json"
 PLUGINS_FOLDER = "plugins"
 ENV_DIRS = "ASTROVIEW_LITE_PLUGINS"
 MAX_FAILURES = 3  # failed callbacks before a plugin is switched off for the session
@@ -124,11 +123,14 @@ def _parse_hud_declaration(raw: Any) -> tuple[HudDeclaration | None, str]:
     return None, "hud 须为布尔值或包含 label / action 的对象"
 
 
-def read_manifest(folder: Path) -> PluginInfo:
+def read_manifest(folder: Path, raw: bytes | None = None) -> PluginInfo:
     info = PluginInfo(id=folder.name, folder=folder)
     try:
-        data = json.loads((folder / MANIFEST).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
+        if raw is None:
+            with (folder / MANIFEST).open("rb") as stream:
+                raw = read_manifest_bytes(stream)
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as exc:
         info.status, info.error = "invalid", f"无法读取 {MANIFEST}：{exc}"
         return info
     if not isinstance(data, dict):
@@ -160,12 +162,13 @@ def read_manifest(folder: Path) -> PluginInfo:
     return info
 
 
-def validate_install_manifest(folder: Path) -> str:
-    """Validate a staged plugin's manifest and entry module and return its install ID."""
-    info = read_manifest(folder)
+def validate_install_manifest(folder: Path, raw: bytes | None = None,
+                              is_file: Callable[[Path], bool] = Path.is_file) -> str:
+    """Apply the same manifest and module checks to a ZIP index or a folder."""
+    info = read_manifest(folder, raw)
     if info.status != "found":
         raise PluginImportError(info.error)
-    if not ((folder / f"{info.module}.py").is_file() or (folder / info.module / "__init__.py").is_file()):
+    if not (is_file(folder / f"{info.module}.py") or is_file(folder / info.module / "__init__.py")):
         raise PluginImportError(f"插件 {info.id} 缺少模块 {info.module}")
     return info.id
 

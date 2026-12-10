@@ -88,11 +88,51 @@ class PluginImportTests(unittest.TestCase):
             for name, data in files(plugin_id).items():
                 entries[f"release/{plugin_id}/{name}"] = data
         entries["release/one/vendor/resource.bin"] = b"\x00\xff"
-        result = self.host.import_plugin(self.archive(entries))
+        entries["release/one/empty/"] = b""
+        package = self.archive(entries)
+        with mock.patch.object(zipfile.ZipFile, "open", autospec=True, side_effect=zipfile.ZipFile.open) as opened:
+            result = self.host.import_plugin(package)
+        self.assertNotIn("release/README.txt", [call.args[1].filename for call in opened.call_args_list])
         self.assertEqual({(p.id, p.status) for p in result}, {("one", "loaded"), ("two", "loaded")})
         self.assertEqual((self.installed / "one/vendor/resource.bin").read_bytes(), b"\x00\xff")
+        self.assertTrue((self.installed / "one/empty").is_dir())
         self.assertEqual({p.name for p in self.installed.iterdir()}, {"one", "two"})
         self.assertEqual(default_dirs(), [self.override, self.installed])
+
+    def test_wrong_zips_are_rejected_without_opening_members_or_creating_install_directory(self):
+        portable = {"viewer/AstroViewLite.exe": "application", "viewer/_internal/base_library.zip": "runtime"}
+        bundled = {"viewer/plugins/one/" + k: v for k, v in files("one").items()}
+        for entries, message in (({"data/image.fits": "data"}, "plugin.json"),
+                                 (portable, "主程序便携包"), (portable | bundled, "主程序便携包")):
+            package = self.archive(entries)  # arbitrary filename throughout
+            with self.subTest(message=message), mock.patch.object(zipfile.ZipFile, "open") as opened:
+                with self.assertRaisesRegex(PluginImportError, message):
+                    self.host.import_plugin(package)
+                opened.assert_not_called()
+                self.assertFalse(self.installed.exists())
+                self.assertEqual(self.host.plugins, [])
+
+    def test_all_manifests_and_entry_modules_are_checked_before_payload_reads(self):
+        first = {"a/" + k: v for k, v in files("one").items()}
+        for manifest, reason in (("{", "plugin.json"), ('{"id":"two","api_version":2}', "API"),
+                                 ('{"id":"two","api_version":1}', "缺少模块"), (" " * (1024**2 + 1), "1 MiB"),
+                                 ('{"id":"one","api_version":1}', "ID 重复")):
+            entries = first | {"z/plugin.json": manifest, "z/one.py": "def register(context): pass"}
+            package = self.archive(entries)
+            with self.subTest(reason=reason), mock.patch.object(
+                    zipfile.ZipFile, "open", autospec=True, side_effect=zipfile.ZipFile.open) as opened:
+                with self.assertRaisesRegex(PluginImportError, reason):
+                    self.host.import_plugin(package)
+                self.assertEqual([call.args[1].filename for call in opened.call_args_list],
+                                 ["a/plugin.json", "z/plugin.json"])
+                self.assertFalse(self.installed.exists())
+
+    def test_folder_checks_manifest_before_copying_resources(self):
+        plugin = self.folder({"plugin.json": '{"id":"one","api_version":1}', "resource.bin": "contents"})
+        with mock.patch("shutil.copyfile") as copy_payload, self.assertRaisesRegex(PluginImportError, "缺少模块"):
+            self.host.import_plugin(plugin)
+        copy_payload.assert_not_called()
+        self.assertFalse(self.installed.exists())
 
     def test_observatory_sites_provides_yaoan_fits_coordinates(self):
         examples = Path(__file__).resolve().parents[1] / "plugin-examples"
@@ -140,7 +180,7 @@ class PluginImportTests(unittest.TestCase):
         for folder, reason in (("nested", "嵌套"), ("duplicate", "ID 重复")):
             with self.subTest(folder=folder), self.assertRaisesRegex(PluginImportError, reason):
                 self.host.import_plugin(self.root / folder)
-            self.assertEqual(list(self.installed.iterdir()), [])
+            self.assertEqual(list(self.installed.glob("*")), [])
 
     @unittest.skipUnless(os.name == "nt", "Windows file sharing semantics")
     def test_locked_staging_note_does_not_hide_a_published_plugin(self):
@@ -149,7 +189,7 @@ class PluginImportTests(unittest.TestCase):
         rename = Path.rename
 
         def publish(path, destination):
-            opened.append((path.parent / "note.txt").open("rb"))
+            opened.append((path.parent / "locked-staging-note.txt").open("xb"))
             return rename(path, destination)
 
         try:
@@ -205,7 +245,7 @@ class PluginImportTests(unittest.TestCase):
                     {"plugin.json": '{"id":"different","api_version":2}'}):
             with self.subTest(bad=bad), self.assertRaises(PluginImportError):
                 self.host.import_plugin(self.archive(entries | {"second/" + k: v for k, v in bad.items()}))
-            self.assertEqual(list(self.installed.iterdir()), [])
+            self.assertEqual(list(self.installed.glob("*")), [])
         self.assertTrue((self.override / "alias/known.py").is_file())
 
     def test_handles_directory_conflict_and_rejects_invalid_archive_paths(self):
@@ -235,7 +275,7 @@ class PluginImportTests(unittest.TestCase):
             self.skipTest(f"hard links unavailable: {exc}")
         with self.assertRaisesRegex(PluginImportError, "链接"):
             self.host.import_plugin(folder)
-        self.assertEqual(list(self.installed.iterdir()), [])
+        self.assertFalse(self.installed.exists())
 
     def test_mid_publication_failure_rolls_back_only_new_plugins(self):
         entries = {f"{p}/{k}": v for p in ("alpha", "beta") for k, v in files(p).items()}

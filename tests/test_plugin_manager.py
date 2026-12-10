@@ -99,6 +99,31 @@ class PluginManagerTests(unittest.TestCase):
             self.assertTrue(dialog.notice.text())
             self.assertEqual(set(rows()), {"Lens", "Optics"})
 
+    def test_same_import_button_recovers_after_selecting_portable(self):
+        portable = self.root / "download.zip"
+        with zipfile.ZipFile(portable, "w") as archive:
+            archive.writestr("app/AstroViewLite.exe", "app")
+            archive.writestr("app/_internal/runtime.dll", "runtime")
+        plugin = write_plugin(self.root / "source", "lens", name="Lens")
+        bundle = self.root / "bundle.zip"
+        with zipfile.ZipFile(bundle, "w") as archive:
+            for entry in plugin.iterdir():
+                archive.write(entry, entry.name)
+        target = self.root / "installed"
+        dialog = PluginManagerDialog(self.host, self.window)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        with mock.patch("astroview_lite.plugins.install_directory", return_value=target), mock.patch.object(
+                QFileDialog, "getOpenFileName", side_effect=[(str(portable), ""), (str(bundle), "")]):
+            dialog.import_zip.click()
+            self.assertTrue(dialog.notice.isVisible())
+            self.assertIn("-plugins.zip", dialog.notice.text())
+            self.assertTrue(dialog.import_zip.isEnabled())
+            self.assertFalse(target.exists())
+            dialog.import_zip.click()
+            self.assertEqual(dialog.listing.topLevelItem(0).text(1), "已加载")
+            self.assertEqual(self.host.loaded(), ["lens"])
+
     def test_manager_shows_trust_note_and_opens_install_directory(self):
         target = self.root / "应用" / "plugins"
         dialog = PluginManagerDialog(self.host, self.window)
