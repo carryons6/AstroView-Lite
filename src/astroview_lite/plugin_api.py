@@ -28,9 +28,11 @@ AstroView Lite 0.3.0: :meth:`PluginContext.files`, :meth:`PluginContext.on_files
 :meth:`PluginContext.set_action_in_context_menu`, :meth:`PluginContext.hud_plugins`,
 :meth:`PluginContext.set_hud_visible`, :meth:`PluginContext.huds_collapsed`,
 :meth:`PluginContext.set_huds_collapsed` and :meth:`PluginContext.on_plugins_changed`.
+AstroView Lite 0.3.2: :meth:`Overlay.add_text`.
 The plugin API version stays 1; a plugin that needs them checks
-``hasattr(context, "files")`` (or ``"hud"``, ``"hud_plugins"``) and declines
-to start on an older viewer.
+``hasattr(context, "files")`` (or ``"hud"``, ``"hud_plugins"``, or
+``hasattr(context.overlay(), "add_text")``) and declines to start, or does
+without, on an older viewer.
 
 Modules a plugin may import in the portable build: NumPy, Astropy, PySide6's
 QtCore, QtGui, QtWidgets and QtNetwork, and the parts of the standard library
@@ -176,6 +178,25 @@ class Overlay:
         if len(checked) < 2:
             raise ValueError("折线至少需要两个点")
         self._host.overlay_add_line(self._info, tuple(checked), QColor(color), width, dashed=bool(dashed))
+
+    def add_text(self, x: float, y: float, text: str, color: QColor | str = "#ffffff", *,
+                 size: float = 0.0, offset: tuple[float, float] = (6.0, -6.0)) -> None:
+        """One line of ``text`` beside pixel position (x, y), outlined in black so it reads on any image.
+
+        The text's left end, centred vertically, is placed ``offset`` screen
+        pixels (right, down) from the position, so it keeps its distance at
+        every zoom; the default puts it up and to the right. ``size`` is a
+        point size; 0 uses the viewer's font. Line breaks become spaces.
+
+        Experimental extension of API 1 (AstroView Lite 0.3.2).
+        """
+        label = " ".join(str(text).split())
+        if not label:
+            raise ValueError("文字不能为空")
+        if isinstance(offset, (str, bytes)) or len(offset) != 2:
+            raise TypeError(f"offset 须为 (dx, dy) 二元组：{offset!r}")
+        self._host.overlay_add_text(self._info, float(x), float(y), label, QColor(color), max(float(size), 0.0),
+                                    float(offset[0]), float(offset[1]))
 
     def clear(self) -> None:
         """Remove this plugin's shapes from the frame shown; other frames keep theirs."""

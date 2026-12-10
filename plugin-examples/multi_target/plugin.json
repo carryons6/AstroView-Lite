@@ -1,0 +1,13 @@
+{
+  "id": "multi_target",
+  "name": "多目标轨迹",
+  "version": "1.0.0",
+  "api_version": 1,
+  "module": "multi_target",
+  "requires": ["moving_target", "sep_centroid"],
+  "hud": {
+    "label": "多目标 HUD",
+    "action": "hud"
+  },
+  "description": "同一序列中同时跟踪多个移动目标，每个目标单独拟合轨迹（模型与移动目标插件相同）。按 T 单击目标：落在某个目标的预测范围内直接归入，否则选择归属或新建。跟踪全部帧时，轨迹交会处的同一个源不归任何目标。按 Shift+T 打开面板。"
+}

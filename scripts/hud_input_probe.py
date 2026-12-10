@@ -90,6 +90,30 @@ def register(context):
         assert canvas.overlay("sep_centroid") == sep_marks
         result["sepTrackLink"] = {"qRecorded": True, "mUpdatedHud": True}
 
+    def verify_multi_target(tracker):
+        """T and a click start target T1 with its name drawn; Shift+T opens the panel."""
+        assert not tracker.targets
+        window.activateWindow()
+        canvas.setFocus()
+        app.processEvents()
+        key(Qt.Key.Key_T, "t")
+        assert canvas.is_picking()
+        click(canvas.image_to_widget(QPointF(46.5, window.frame.height - 37.5)))
+        target, = tracker.targets
+        point = target.positions[window.frame.path]
+        assert target.name == "T1" and point.kind == "click", (target.name, point)
+        assert abs(point.x - 45.25) < 0.3 and abs(point.y - 36.75) < 0.3, (point.x, point.y)
+        labels = [s.text for s in canvas.overlay("multi_target") if hasattr(s, "text")]
+        assert labels == (["T1"] if tracker.labels_supported else []), labels
+        assert "multi_target" in dict(canvas.hud_rects())
+        assert canvas.grab().save(str(evidence / "multi-target.png"))
+        key(Qt.Key.Key_T, "T", Qt.KeyboardModifier.ShiftModifier)
+        assert tracker.panel is not None and tracker.panel.isVisible()
+        assert tracker.panel.target_table.rowCount() == 1
+        assert tracker.panel.grab().save(str(evidence / "multi-target-panel.png"))
+        tracker.panel.close()
+        result["multiTarget"] = {"x": point.x, "y": point.y, "labels": labels, "panel": True}
+
     def after_edit():
         if api.last().params["detect_sigma"] != 2:
             later(after_edit)
@@ -105,10 +129,15 @@ def register(context):
             manager = context.service("hud_manager")
         except LookupError:
             manager = None
+        try:  # likewise multi_target (0.3.2 bundles)
+            multi = context.service("multi_target")
+        except LookupError:
+            multi = None
         if manager is not None:
             top_texts = [a.text() for a in window.context_menu(QPoint(10, 10)).actions()]
             assert "HUD 管理" in top_texts and "SEP HUD" not in top_texts and "移动目标 HUD" not in top_texts, top_texts
-            assert {e.plugin_id for e in manager.entries()} == {"sep_hud", "moving_target"}
+            huds = {"sep_hud", "moving_target"} | ({"multi_target"} if multi is not None else set())
+            assert {e.plugin_id for e in manager.entries()} == huds
             key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
             assert manager.is_collapsed() and "sep_hud" not in dict(canvas.hud_rects())
             key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
@@ -121,6 +150,8 @@ def register(context):
             result["hudManager"] = {"entries": [e.plugin_id for e in manager.entries()], "folded": True,
                                     "collapseRestored": True, "qRestored": True}
         verify_track_link()
+        if multi is not None:
+            verify_multi_target(multi)
         result["ok"] = True
         finish()
 

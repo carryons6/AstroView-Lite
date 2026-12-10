@@ -6,8 +6,9 @@
    _internal runtime. Installs the entire separate plugin ZIP in that
    deployment and starts a normal instance; it claims the single-instance name.
 2. A normal launch with --new-window loads every plugin in the bundle. The
-   bundle must contain the six core plugins; optional ones (hud_manager, 0.3.1+)
-   add their own actions and checks, so 0.3.0 and 0.3.1 bundles both pass.
+   bundle must contain the six core plugins; optional ones (hud_manager, 0.3.1+;
+   multi_target, 0.3.2+) add their own actions and checks, so 0.3.0, 0.3.1 and
+   0.3.2 bundles all pass.
 3. With the normal instance running, --safe-mode opens its own window, shows the
    image and loads no plugin.
 4. A plain second launch still hands its file to the running instance.
@@ -42,7 +43,8 @@ from astroview_lite.plugins import discover, validate_install_manifest
 CORE_PLUGINS = {"png_export", "sep_base", "sep_centroid", "sep_hud", "moving_target", "observatory_sites"}
 CORE_ACTIONS = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…",
                 "标记移动目标", "移动目标面板…", "移动目标 HUD"}
-OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"}}
+OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"},
+                    "multi_target": {"标记目标", "标记新目标", "多目标面板…", "多目标 HUD"}}
 
 
 def run(exe: Path, args: list[str], env: dict, timeout: float = 90) -> tuple[int, float]:
@@ -55,10 +57,10 @@ def read(report: Path) -> dict | None:
     return json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
 
 
-def verify_hud(exe, folder, env, evidence, hud_manager=False):
+def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False):
     """Drive the released plugins through Qt; compare their measurements to the checkout.
 
-    With ``hud_manager`` the bundle ships it, so the probe must also have checked it.
+    With ``hud_manager`` or ``multi_target`` the bundle ships it, so the probe must also have checked it.
     """
     import sep
     from astropy.wcs import WCS
@@ -86,6 +88,8 @@ def verify_hud(exe, folder, env, evidence, hud_manager=False):
         return {"ok": False, "exit": code, "probe": record}
     if hud_manager and not record.get("hudManager"):
         return {"ok": False, "exit": code, "probe": record, "error": "hud_manager is bundled but was not checked"}
+    if multi_target and not record.get("multiTarget"):
+        return {"ok": False, "exit": code, "probe": record, "error": "multi_target is bundled but was not checked"}
     path = ROOT / "plugin-examples/sep_centroid/sep_centroid.py"
     spec = importlib.util.spec_from_file_location("hud_source_reference", path)
     core = importlib.util.module_from_spec(spec)
@@ -179,7 +183,8 @@ def main() -> int:
             result["secondLaunchForwarded"] = code == 0 and not report.exists() and primary.poll() is None
             result["forwarded"] = {"exit": code, "seconds": round(seconds, 2), "reportWritten": report.exists()}
             result["hudMeasurement"] = verify_hud(exe, folder, env, (args.evidence or (folder/"screens")).resolve(),
-                                                  hud_manager="hud_manager" in bundled)
+                                                  hud_manager="hud_manager" in bundled,
+                                                  multi_target="multi_target" in bundled)
         finally:
             if primary is not None and primary.poll() is None:
                 primary.terminate()

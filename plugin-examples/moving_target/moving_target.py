@@ -14,6 +14,10 @@ and the predictions are the same; with different exposure times it matters.
 Only positions found in the image (clicked, or detected near a prediction)
 enter the fit. A prediction lies on the model already, so adding it would not
 change the trajectory and would only make the uncertainty look smaller.
+
+The module itself is offered to other plugins as the ``moving_target_model``
+service (1.3.0): multi_target fits each of its targets with :func:`solve`,
+:func:`predict` and the other module-level functions here.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Callable
 import warnings
 
@@ -1858,4 +1863,5 @@ def register(context):
         raise RuntimeError("需要 sep_centroid 1.5.0 或更新")
     tracker = MovingTargetTracker(context, centroid)
     context.provide("moving_target", tracker)
+    context.provide("moving_target_model", sys.modules[__name__])  # the trajectory model, for multi_target
     return tracker
