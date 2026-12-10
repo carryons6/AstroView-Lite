@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -15,7 +16,9 @@ from astroview_lite.plugins import PluginHost
 from astroview_lite.window import MainWindow
 
 application()
-from PySide6.QtCore import QSettings, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QSettings, Qt  # noqa: E402
+from PySide6.QtGui import QKeyEvent  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from astroview_lite.canvas import OverlayCircle, OverlayLine, OverlayText  # noqa: E402
 
@@ -48,6 +51,11 @@ def motion(name, t):
 def gaussian(x, y, sigma=1.5, flux=6000.0):
     yy, xx = np.mgrid[:SHAPE[0], :SHAPE[1]]
     return flux / (2 * np.pi * sigma ** 2) * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2))
+
+
+def key(widget, code, text, modifiers=Qt.KeyboardModifier.NoModifier):
+    for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QApplication.sendEvent(widget, QKeyEvent(kind, code, modifiers, text))
 
 
 def write_sequence(folder: Path, count=8, names="ABC"):
@@ -97,12 +105,15 @@ class MultiTargetTests(unittest.TestCase):
         self.host.load([EXAMPLES])
         self.assertIn("multi_target", self.host.loaded(), self.host.get("multi_target").error)
         self.tracker = self.host.service("multi_target")
+        self.single = self.host.service("moving_target")
         self.module = sys.modules["astroview_lite_plugin_multi_target"]
         self.chooser = self.tracker.choose = Chooser()
+        self.assertTrue(self.tracker.on)  # the default once multi_target is installed
 
     def tearDown(self):
-        if self.tracker.panel is not None:
-            self.tracker.panel.close()
+        for panel in (self.tracker.panel, self.single.panel):
+            if panel is not None:
+                panel.close()
         self.window.close()
         self._tmp.cleanup()
 
@@ -134,18 +145,42 @@ class MultiTargetTests(unittest.TestCase):
     def assert_near(self, position, xy, limit=0.15):
         self.assertLess(math.hypot(position.x - xy[0], position.y - xy[1]), limit)
 
-    def test_actions_shortcuts_and_model_service(self):
+    def test_takes_over_m_shift_m_and_the_hud(self):
         info = self.host.get("multi_target")
-        self.assertEqual([a.text() for a in info.actions], ["标记目标", "标记新目标", "多目标面板…", "多目标 HUD"])
-        self.assertEqual([a.shortcut().toString() for a in info.actions], ["T", "", "Shift+T", ""])
+        self.assertEqual([a.text() for a in info.actions], ["标记新目标", "多目标模式"])
+        self.assertEqual([a.shortcut().toString() for a in info.actions], ["", ""])
         self.assertEqual(info.warnings, [])
+        self.assertTrue(self.tracker.mode_action.isChecked())
         model = self.host.service("moving_target_model")
         self.assertIs(model, sys.modules["astroview_lite_plugin_moving_target"])
         self.assertIs(self.tracker.m, model)
         self.assertTrue(self.tracker.labels_supported)
-        huds = {e.plugin_id: e for e in self.host.hud_plugins()}
-        self.assertEqual(huds["multi_target"].label, "多目标 HUD")
-        self.assertIs(huds["multi_target"].toggle_action, info.actions[3])
+        self.assertNotIn("multi_target", {e.plugin_id for e in self.host.hud_plugins()})  # one HUD switch
+        truth = write_sequence(self.dir / "seq", names="AB", count=4)
+        frames = list(truth["A"])
+        self.open(self.dir / "seq")
+        # M picks a point for the targets, Shift+M opens their panel.
+        key(self.canvas, Qt.Key.Key_M, "m")
+        self.assertTrue(self.canvas.is_picking())
+        key(self.canvas, Qt.Key.Key_M, "m")
+        self.assertFalse(self.canvas.is_picking())
+        self.mark(truth, "A", frames[0])
+        self.assertEqual(len(self.tracker.targets), 1)
+        self.assertEqual(self.single.positions, {})
+        self.assertIsNotNone(self.canvas.hud("multi_target"))
+        self.assertIsNone(self.canvas.hud("moving_target"))
+        self.assertEqual(self.canvas.overlay("moving_target"), [])
+        key(self.canvas, Qt.Key.Key_M, "M", Qt.KeyboardModifier.ShiftModifier)
+        self.assertTrue(self.tracker.panel.isVisible())
+        self.assertIsNone(self.single.panel)
+        # 移动目标 HUD switches the targets' HUD; the settings are moving_target's.
+        self.single.hud_action.trigger()
+        self.assertFalse(self.single.settings["hud"])
+        self.assertIsNone(self.canvas.hud("multi_target"))
+        self.single.hud_action.trigger()
+        self.assertIsNotNone(self.canvas.hud("multi_target"))
+        self.tracker.update_settings({"radius": 6.0})
+        self.assertEqual(self.single.settings["radius"], 6.0)
 
     def test_clicks_go_to_the_predicted_target_or_the_chosen_one(self):
         truth = write_sequence(self.dir / "seq")
@@ -345,22 +380,218 @@ class MultiTargetTests(unittest.TestCase):
         self.tracker.clear_all()
         self.assertEqual(panel.target_table.rowCount(), 0)
         self.assertIsNone(panel.table_model.target)
-        self.assertFalse(self.canvas.hud("multi_target") if self.canvas.hud("multi_target") else None)
+        self.assertIsNone(self.canvas.hud("multi_target"))
         self.mark(truth, "A", frames[1])
         self.assertEqual([t.name for t in self.tracker.targets], ["T1"])
 
-    def test_sep_picks_join_targets_when_enabled(self):
-        truth = write_sequence(self.dir / "seq", names="AB", count=4)
+    def test_sep_picks_only_join_where_they_cannot_disturb_a_track(self):
+        truth = write_sequence(self.dir / "seq", names="AB", count=6)
         frames = list(truth["A"])
         self.open(self.dir / "seq")
         api = self.tracker.centroid
+        toasts = []
+        self.tracker.context.toast = toasts.append
         self.tracker.update_settings({"link_sep_picks": True})
+        self.assertTrue(self.single.settings["link_sep_picks"])
         x, y = truth["A"][frames[0]]
         api.pick(x + 1, y)
-        self.assertEqual([t.name for t in self.tracker.targets], ["T1"])
-        self.assertEqual(self.tracker.targets[0].positions[frames[0]].kind, "click")
-        api.pick(5, 5)  # no source there: not added
-        self.assertEqual(len(self.tracker.targets[0].positions), 1)
+        self.assertEqual(self.tracker.targets, [])  # no target is started from Q
+        self.assertIn("不在任何目标的预测范围内", toasts[-1])
+        for i in (0, 2):
+            for name in "AB":
+                self.mark(truth, name, frames[i])
+        t1, t2 = self.tracker.targets
+        self.assertEqual(len(self.chooser.calls), 3)
+        # A star measured with Q is outside every search radius: nothing changes, nothing is asked.
+        self.go(frames[3])
+        api.pick(130, 95)
+        self.assertIn("不在任何目标的预测范围内", toasts[-1])
+        self.assertFalse(any(frames[3] in t.positions for t in self.tracker.targets))
+        self.assertEqual(len(self.chooser.calls), 3)
+        # Another source inside a target's search radius does not replace the position it has there.
+        x, y = truth["A"][frames[3]]
+        held = self.tracker.m.Position(frames[3], x, y, "auto", use=False)  # unticked: the radius stays 8 px
+        t1.positions[frames[3]] = held
+        frame = self.tracker.context.frame()
+        other = SimpleNamespace(ok=True, x=x + 3.0, y=y, r50=1.8)
+        self.tracker._on_sep_pick(frame, other)
+        self.assertIs(t1.positions[frames[3]], held)
+        self.assertIn("T1 在本帧已有另一个位置", toasts[-1])
+        # On a frame without a position, a measurement in one target's search radius joins it, without asking.
+        del t1.positions[frames[3]]
+        api.pick(x + 0.6, y - 0.4)
+        joined = t1.positions[frames[3]]
+        self.assertEqual((joined.kind, joined.sep["method"]), ("click", "extract"))
+        self.assert_near(joined, (x, y))
+        self.assertIs(self.tracker.active, t1)
+        self.assertEqual(len(self.chooser.calls), 3)
+        api.pick(5, 5)  # a failed measurement
+        self.assertEqual(sum(len(t.positions) for t in self.tracker.targets), 5)
+        # In the single mode the single track takes the measurement and the targets stay as they are.
+        self.single.set_multi(False)
+        api.pick(*truth["B"][frames[3]])
+        self.assertNotIn(frames[3], t2.positions)
+        self.assert_near(self.single.positions[frames[3]], truth["B"][frames[3]])
+
+    def test_switching_modes_carries_the_track_and_swaps_marks_hud_and_panel(self):
+        truth = write_sequence(self.dir / "seq", names="AB")
+        frames = list(truth["A"])
+        self.open(self.dir / "seq")
+        # Start in the single mode and mark a track there.
+        self.tracker.mode_action.trigger()
+        self.assertFalse(self.tracker.on)
+        self.assertFalse(self.single.settings["multi"])
+        x, y = truth["B"][frames[0]]
+        self.single.mark(x + 1, y)
+        self.go(frames[2])
+        x, y = truth["B"][frames[2]]
+        self.single.mark(x + 1, y)
+        self.assertTrue(self.single.solution.ok)
+        self.assertIsNotNone(self.canvas.hud("moving_target"))
+        self.assertIsNone(self.canvas.hud("multi_target"))
+        self.single.open_panel()
+        self.assertTrue(self.single.panel.mode_button.isVisible())
+        # To the multi-target mode: the track becomes T1, the panel and HUD are the targets'.
+        self.single.panel.mode_button.click()
+        self.assertTrue(self.tracker.on and self.tracker.mode_action.isChecked())
+        t1, = self.tracker.targets
+        self.assertEqual(set(t1.positions), {frames[0], frames[2]})
+        self.assertIsNot(t1.positions[frames[0]], self.single.positions[frames[0]])  # a copy
+        self.assertFalse(self.single.panel.isVisible())
+        self.assertTrue(self.tracker.panel.isVisible())
+        self.assertIsNone(self.canvas.hud("moving_target"))
+        self.assertIsNotNone(self.canvas.hud("multi_target"))
+        self.assertEqual(self.canvas.overlay("moving_target"), [])
+        self.go(frames[0])  # the single track's marks drawn there earlier stay hidden
+        self.assertEqual(self.canvas.overlay("moving_target"), [])
+        self.assertTrue(self.shapes(OverlayCircle))
+        # Add a second target and a position to T1, select T2 and go back: T2 becomes the single track.
+        self.mark(truth, "A", frames[0], new=True)
+        t2 = self.tracker.targets[1]
+        self.chooser.answers = [t2]
+        self.mark(truth, "A", frames[3])
+        self.assertEqual(set(t2.positions), {frames[0], frames[3]})
+        self.tracker.panel.mode_button.click()
+        self.assertFalse(self.tracker.on)
+        self.assertEqual(set(self.single.positions), {frames[0], frames[3]})
+        self.assertTrue(self.single.panel.isVisible())
+        self.assertFalse(self.tracker.panel.isVisible())
+        self.assertEqual(self.canvas.overlay("multi_target"), [])
+        self.assertIsNone(self.canvas.hud("multi_target"))
+        self.single.mark_action.trigger()  # M marks the single track again
+        self.assertTrue(self.canvas.is_picking())
+        self.single.mark_action.trigger()
+        self.tracker.start_mark(new=True)  # 标记新目标 is the multi mode's only
+        self.assertFalse(self.canvas.is_picking())
+        # Edits in the single mode go back to the same target; no duplicate is made.
+        self.single.remove([frames[3]])
+        self.single.set_multi(True)
+        self.assertEqual([t.name for t in self.tracker.targets], ["T1", "T2"])
+        self.assertEqual(set(t2.positions), {frames[0]})
+        self.assertIn(frames[3], t2.dismissed)
+        self.assertEqual(set(t1.positions), {frames[0], frames[2]})
+        # The mode is remembered.
+        self.assertTrue(self.single._read_settings()["multi"])
+
+    def test_track_all_takes_out_positions_that_do_not_belong(self):
+        truth = write_sequence(self.dir / "seq")
+        frames = list(truth["A"])
+        self.open(self.dir / "seq")
+        t1, t2, t3 = self.start_three(truth, frames)
+        self.assertEqual(self.tracker.track_all(), (16, 18))
+        self.assertEqual(self.tracker.last_clean, (0, 0))  # honest scatter is never taken out
+        self.assertEqual([self.tracker.foreign(t) for t in (t1, t2, t3)], [[], [], []])
+        # As if Q had put a star into T1 on frame 4 and B into T1 on frame 7, where B had not been found.
+        position = self.tracker.m.Position
+        t1.positions[frames[3]] = position(frames[3], 130.0, 95.0, "click")
+        x, y = truth["B"][frames[6]]
+        t1.positions[frames[6]] = position(frames[6], x, y, "click")
+        del t3.positions[frames[6]]
+        self.tracker.refresh()
+        self.assertEqual({p.path for p in self.tracker.foreign(t1)}, {frames[3], frames[6]})
+        self.assertEqual([self.tracker.foreign(t) for t in (t2, t3)], [[], []])
+        found, checked = self.tracker.track_all()
+        self.assertEqual(self.tracker.last_clean, (1, 1))
+        self.assert_near(t1.positions[frames[3]], truth["A"][frames[3]])  # found again where it belongs
+        self.assert_near(t1.positions[frames[6]], truth["A"][frames[6]])
+        self.assertEqual(t1.positions[frames[6]].kind, "auto")
+        self.assertEqual((t3.positions[frames[6]].x, t3.positions[frames[6]].kind), (x, "click"))  # given to B
+        self.assertNotIn(frames[6], t3.crossings)
+        self.assertFalse(t1.solution.outliers)
+        self.assertEqual(found, 2)
+        # Unticked positions are the user's to keep.
+        t2.positions[frames[1]] = position(frames[1], 20.0, 20.0, "click", use=False)
+        self.tracker.track_all()
+        self.assertIn(frames[1], t2.positions)
+
+    def test_sep_values_table_and_exports(self):
+        truth = write_sequence(self.dir / "seq a", names="AB", count=5)  # a space in the path
+        frames = list(truth["A"])
+        self.open(self.dir / "seq a")
+        for i in (0, 2):
+            for name in "AB":
+                self.mark(truth, name, frames[i])
+        t1, t2 = self.tracker.targets
+        clicked = t1.positions[frames[0]].sep
+        self.assertEqual(clicked["method"], "extract")
+        for key_ in ("flux", "flux_err", "snr", "peak", "background", "rms", "r50", "fwhm", "a", "b", "theta", "npix"):
+            self.assertIsNotNone(clicked[key_], key_)
+        self.assertAlmostEqual(clicked["flux"], 6000, delta=600)
+        self.tracker.track_all()
+        found = t1.positions[frames[1]].sep
+        self.assertEqual(found["method"], "winpos")
+        self.assertIsNotNone(found["flux"])
+        self.assertIsNone(found["fwhm"])  # not measured from a prediction
+        # The table and the HUD show them.
+        self.tracker.set_active(t1)
+        self.tracker.open_panel()
+        model = self.tracker.panel.table_model
+        self.assertEqual(model.COLUMNS[6:9], ("流量", "SNR", "FWHM"))
+        flux = model.index(0, 6).data()
+        self.assertEqual(flux, f"{clicked['flux']:.5g}")
+        self.assertIn("椭圆", model.index(0, 6).data(Qt.ItemDataRole.ToolTipRole))
+        self.assertEqual(model.index(1, 8).data(), "—")
+        self.assertIn("不测形状", model.index(1, 6).data(Qt.ItemDataRole.ToolTipRole))
+        self.go(frames[0])
+        self.assertTrue(dict(self.tracker.hud_rows())["流量"].startswith(f"{clicked['flux']:.5g} ± "))
+        # CSV: Chinese headers and every SEP value.
+        csv = self.tracker.csv_text().splitlines()
+        header = csv[0].split(",")
+        self.assertEqual(header[:4], ["目标", "模型", "序号", "文件"])
+        self.assertEqual(header[-13:], ["检测方式", "流量", "流量误差", "SNR", "峰值", "背景", "背景rms", "r50_px",
+                                        "FWHM_px", "a_px", "b_px", "theta_deg", "像素数"])
+        self.assertEqual(len(csv), 1 + 2 * len(frames))
+        # TXT: one '#' header line, then aligned rows that astropy reads, notes at the end.
+        from astropy.io import ascii as astropy_ascii
+        written = []
+
+        def save(caption, suggested, file_filter):
+            written.append(file_filter)
+            return str(self.dir / "out.txt")
+        self.host.save_dialog = save
+        path = self.tracker.export_table()
+        self.assertEqual(path, self.dir / "out.txt")
+        self.assertIn("*.txt", written[0])
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# target "))
+        self.assertTrue(text.isascii())  # readers that assume the system code page still work
+        self.assertIn("# T1: model auto->linear, ", text)
+        self.assertIn(" DATE-OBS+EXPTIME/2 ", text)
+        table = astropy_ascii.read(str(path), format="commented_header")
+        self.assertEqual(table.colnames[:4], ["target", "model", "frame", "file"])
+        self.assertEqual(len(table), 2 * len(frames))
+        self.assertEqual(list(table["target"][:2]), ["T1", "T1"])
+        self.assertEqual(table["file"][0], str(frames[0]))  # quoted: the path has a space
+        self.assertEqual((table["status"][0], table["in_fit"][0], table["method"][1]), ("click", "yes", "winpos"))
+        self.assertAlmostEqual(float(table["flux"][0]), clicked["flux"], delta=0.01 * clicked["flux"])
+        self.assertTrue(np.isnan(table["fwhm_px"][1]))
+        self.assertTrue(np.isfinite(table["mjd"]).all())
+        guessed = astropy_ascii.read(str(path))  # astropy's own guess finds the same columns
+        self.assertEqual(guessed.colnames, table.colnames)
+        # CSV by its extension, or without one.
+        self.host.save_dialog = lambda caption, suggested, file_filter: str(self.dir / "out")
+        self.assertEqual(self.tracker.export_table(), self.dir / "out.csv")
+        self.assertTrue((self.dir / "out.csv").read_text(encoding="utf-8-sig").startswith("目标,模型,"))
 
     def test_register_needs_the_model_service(self):
         class Context:
@@ -374,10 +605,14 @@ class MultiTargetTests(unittest.TestCase):
 
             hud = on_frame_changed = files = show_file = staticmethod(lambda *a: None)
 
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.3.0"):
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.4.0"):
             self.module.register(Context({"sep_centroid": object()}))
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.4.0"):  # 1.3.0: no attach_multi
+            self.module.register(Context({"moving_target_model": self.tracker.m, "moving_target": object(),
+                                          "sep_centroid": object()}))
         with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.5.0"):
-            self.module.register(Context({"moving_target_model": object(), "sep_centroid": object()}))
+            self.module.register(Context({"moving_target_model": self.tracker.m, "moving_target": self.single,
+                                          "sep_centroid": object()}))
 
     def test_nearest_gaps_and_frame_cache(self):
         gaps = self.module.nearest_gaps(np.array([0.0, 4.0, np.nan, 11.0]), np.array([1.0, 5.0, 10.0]))

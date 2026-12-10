@@ -44,7 +44,7 @@ CORE_PLUGINS = {"png_export", "sep_base", "sep_centroid", "sep_hud", "moving_tar
 CORE_ACTIONS = {"导出显示图像…", "测量质心", "清除质心标记", "插件快捷键…", "SEP HUD", "SEP 参数…",
                 "标记移动目标", "移动目标面板…", "移动目标 HUD"}
 OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"},
-                    "multi_target": {"标记目标", "标记新目标", "多目标面板…", "多目标 HUD"}}
+                    "multi_target": {"标记新目标", "多目标模式"}}
 
 
 def run(exe: Path, args: list[str], env: dict, timeout: float = 90) -> tuple[int, float]:

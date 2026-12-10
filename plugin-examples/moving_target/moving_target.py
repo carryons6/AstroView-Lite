@@ -17,11 +17,14 @@ change the trajectory and would only make the uncertainty look smaller.
 
 The module itself is offered to other plugins as the ``moving_target_model``
 service (1.3.0): multi_target fits each of its targets with :func:`solve`,
-:func:`predict` and the other module-level functions here.
+:func:`predict` and the other module-level functions here. When multi_target is
+installed it takes over M, Shift+M and the HUD while its mode is on (1.4.0,
+:meth:`MovingTargetTracker.attach_multi`); the user can switch back to the
+single track, and the positions go along.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 import json
 import logging
@@ -31,6 +34,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Callable
+import unicodedata
 import warnings
 
 import numpy as np
@@ -87,6 +91,7 @@ DEFAULTS = {
     "model": "auto", "robust": True, "clip": CLIP_SIGMAS, "coords": "pixel", "time_mode": "auto", "time_key": "DATE-OBS",
     "time_meaning": "start", "time_unit": "auto", "exposure_key": "EXPTIME",
     "auto": False, "winpos": True, "radius": 8.0, "hud": True, "link_sep_picks": False,
+    "multi": True,  # with multi_target installed: its mode (several targets) is on
 }
 _CHOICES = {"model": MODELS, "coords": COORDS, "time_mode": TIME_MODES, "time_meaning": MEANINGS, "time_unit": UNITS}
 
@@ -638,6 +643,11 @@ class Position:
     radius: float = MANUAL_RADIUS
     snr: float | None = None
     r50: float | None = None  # half-light radius SEP measured, sizes the winpos window on other frames
+    sep: dict | None = None  # SEP values (see sep_values); None for a click without a source
+
+
+def copy_position(position: Position) -> Position:
+    return replace(position, sep=dict(position.sep) if position.sep else None)
 
 
 @dataclass(frozen=True)
@@ -927,6 +937,244 @@ def _fixed(value, decimals) -> str:
     return "" if value is None else f"{value:.{decimals}f}"
 
 
+# ------------------------------------------------------------ SEP values
+
+SEP_KEYS = ("flux", "flux_err", "snr", "peak", "background", "rms", "r50", "fwhm", "a", "b", "theta", "npix")
+SHAPE_KEYS = ("peak", "r50", "fwhm", "a", "b", "theta", "npix")  # winpos from a prediction does not measure these
+METHOD_TEXT = {"extract": "提取", "winpos": "winpos"}
+
+
+def sep_values(result) -> dict:
+    """What SEP measured for a position: photometry, background and shape, and how it was found.
+
+    "extract": sep.extract, then winpos (a click, or detection with winpos
+    re-detection off). "winpos": winpos straight from the prediction; its
+    window size came from the track, so r50, FWHM and the shape stay empty.
+    """
+    winpos = result.a is None
+    values = {key: getattr(result, key, None) for key in SEP_KEYS}
+    if winpos:
+        values.update(dict.fromkeys(SHAPE_KEYS))
+    values["method"] = "winpos" if winpos else "extract"
+    return values
+
+
+def sep_cells(position) -> tuple[str, str, str, str]:
+    """Flux, SNR and FWHM texts for a table row, and a tooltip with every SEP value."""
+    sep = position.sep if position is not None else None
+    if not sep:
+        return "", "", "", "手动：未找到源，没有 SEP 测量" if position is not None else ""
+    flux = "" if sep.get("flux") is None else f"{sep['flux']:.5g}"
+    snr = "" if sep.get("snr") is None else f"{sep['snr']:.1f}"
+    fwhm = "—" if sep.get("fwhm") is None else f"{sep['fwhm']:.2f}"
+    lines = []
+    if sep.get("flux") is not None:
+        error = f" ± {sep['flux_err']:.3g}" if sep.get("flux_err") is not None else ""
+        lines.append(f"流量 {sep['flux']:.6g}{error}（SNR {snr}）")
+    if sep.get("peak") is not None:
+        lines.append(f"峰值 {sep['peak']:.6g}")
+    if sep.get("background") is not None:
+        rms = f"，rms {sep['rms']:.4g}" if sep.get("rms") is not None else ""
+        lines.append(f"背景 {sep['background']:.6g}{rms}")
+    if sep.get("r50") is not None:
+        lines.append(f"r50 {sep['r50']:.2f} px · FWHM {sep['fwhm']:.2f} px")
+    if sep.get("a") is not None:
+        lines.append(f"椭圆 a {sep['a']:.2f} px, b {sep['b']:.2f} px, θ {sep['theta']:.1f}°")
+    if sep.get("npix") is not None:
+        lines.append(f"像素数 {sep['npix']}")
+    if sep.get("method") == "winpos":
+        lines.append("方式：winpos，从预测位置求窗口质心；窗口取轨迹的 r50，不测形状")
+    else:
+        lines.append("方式：sep.extract 提取后 winpos")
+    return flux, snr, fwhm, "\n".join(lines)
+
+
+def flux_text(position) -> str | None:
+    sep = position.sep if position is not None else None
+    if not sep or sep.get("flux") is None:
+        return None
+    error = f" ± {sep['flux_err']:.3g}" if sep.get("flux_err") is not None else ""
+    snr = f" · SNR {sep['snr']:.1f}" if sep.get("snr") is not None else ""
+    return f"{sep['flux']:.5g}{error}{snr}"
+
+
+# ---------------------------------------------------------------- export
+
+@dataclass(frozen=True)
+class Column:
+    """A column of an exported table: its CSV header, its TXT name and whether its values are numbers."""
+
+    csv: str
+    txt: str
+    numeric: bool = True
+
+
+EXPORT_FILTER = "CSV 文件 (*.csv);;文本表格 (*.txt)"
+STATUS_CODE = {"click": "click", "auto": "auto", "manual": "manual"}
+
+
+def export_columns(unit: str) -> list[Column]:
+    """The columns of a track table; ``unit`` ("px" or "arcsec") is the residual's."""
+    return [
+        Column("序号", "frame"), Column("文件", "file", False), Column("状态", "status", False),
+        Column("参与拟合", "in_fit", False), Column("时刻", "time", False), Column("MJD", "mjd"),
+        Column("时刻来源", "time_source", False), Column("X", "x"), Column("Y", "y"),
+        Column("RA_deg", "ra_deg"), Column("Dec_deg", "dec_deg"), Column("预测X", "pred_x"),
+        Column("预测Y", "pred_y"), Column("预测误差_px", "pred_err_px"), Column(f"残差_{unit}", f"residual_{unit}"),
+        Column("检测方式", "method", False), Column("流量", "flux"), Column("流量误差", "flux_err"),
+        Column("SNR", "snr"), Column("峰值", "peak"), Column("背景", "background"), Column("背景rms", "bkg_rms"),
+        Column("r50_px", "r50_px"), Column("FWHM_px", "fwhm_px"), Column("a_px", "a_px"), Column("b_px", "b_px"),
+        Column("theta_deg", "theta_deg"), Column("像素数", "npix"),
+    ]
+
+
+def export_cells(row, status: tuple[str, str], in_fit: tuple[str, str]) -> list[tuple[str, str]]:
+    """(CSV text, TXT text) for each of :func:`export_columns` of a table row."""
+    position, prediction, time = row.position, row.prediction, row.time
+
+    def same(text):
+        return text, text
+
+    def number(value, spec):
+        return same("" if value is None else format(value, spec))
+    has_time = time is not None and time.t is not None
+    if has_time:
+        clock = format_clock(time.t, time.absolute, full=True)
+        moment = (clock, clock.replace(" ", "T") if time.absolute else f"{time.t:.3f}")
+    else:
+        moment = same("")
+    if time is None:
+        source = ("等间隔", "index")
+    elif has_time:
+        source = (time.source, _ascii(time.source).replace(" ", "") or "header")
+    else:
+        source = (time.note, "none")
+    sep = (position.sep or {}) if position is not None else {}
+    lon = lat = None
+    if position is not None and position.lon is not None:
+        lon, lat = position.lon, position.lat
+    return [
+        same("" if row.number is None else str(row.number)), same(str(row.path)), status, in_fit, moment,
+        number(time.t / DAY if has_time and time.absolute else None, ".9f"), source,
+        number(position.x + 1 if position else None, ".3f"), number(position.y + 1 if position else None, ".3f"),
+        number(lon, ".7f"), number(lat, ".7f"),
+        number(prediction.x + 1 if prediction else None, ".3f"), number(prediction.y + 1 if prediction else None, ".3f"),
+        number(prediction.error if prediction else None, ".3f"), number(row.residual, ".3f"),
+        (METHOD_TEXT.get(sep.get("method"), ""), sep.get("method", "")),
+        number(sep.get("flux"), ".6g"), number(sep.get("flux_err"), ".4g"), number(sep.get("snr"), ".2f"),
+        number(sep.get("peak"), ".6g"), number(sep.get("background"), ".6g"), number(sep.get("rms"), ".4g"),
+        number(sep.get("r50"), ".3f"), number(sep.get("fwhm"), ".3f"), number(sep.get("a"), ".3f"),
+        number(sep.get("b"), ".3f"), number(sep.get("theta"), ".2f"), number(sep.get("npix"), "d"),
+    ]
+
+
+_ASCII = {"（": "(", "）": ")", "−": "-", "→": "->", "″": " arcsec", "°": " deg", "·": ","}
+
+
+def _ascii(text: str) -> str:
+    """``text`` for a TXT export, whose readers may assume the system code page: the symbols spelled out,
+    anything else outside ASCII dropped."""
+    for symbol, plain in _ASCII.items():
+        text = text.replace(symbol, plain)
+    return text.encode("ascii", "ignore").decode()
+
+
+def _display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def _txt_cell(text: str, numeric: bool) -> str:
+    if not text:
+        return "nan" if numeric else "-"
+    if any(c.isspace() or c == '"' for c in text):
+        return '"' + text.replace('"', "'") + '"'
+    return text
+
+
+def table_text(columns, rows, fmt: str, notes=()) -> str:
+    """The table as CSV (Chinese headers, for spreadsheets) or TXT.
+
+    TXT: aligned columns separated by spaces, English names in a ``#`` line
+    first, ``nan`` for a missing number and ``-`` for missing text, text with
+    spaces quoted, and ``notes`` as ``#`` lines after the data, so that
+    astropy.io.ascii, TOPCAT and numpy.genfromtxt all take the first line as
+    the column names.
+    """
+    if fmt == "csv":
+        lines = [",".join(_csv_field(c.csv) for c in columns)]
+        lines += [",".join(_csv_field(cell[0]) for cell in row) for row in rows]
+        return "\r\n".join(lines) + "\r\n"
+    table = [[c.txt for c in columns]]
+    table += [[_txt_cell(cell[1], c.numeric) for cell, c in zip(row, columns)] for row in rows]
+    widths = [max(_display_width(line[i]) for line in table) for i in range(len(columns))]
+
+    def line(cells, prefix):
+        padded = []
+        for cell, width, column in zip(cells, widths, columns):
+            space = " " * (width - _display_width(cell))
+            padded.append(space + cell if column.numeric else cell + space)
+        return (prefix + "  ".join(padded)).rstrip()
+    lines = [line(table[0], "# ")] + [line(cells, "  ") for cells in table[1:]]
+    lines += [f"# {note}" for note in notes]
+    return "\n".join(lines) + "\n"
+
+
+def fit_note(name: str, model: str, solution) -> str:
+    """One ``#`` line of a TXT export about a track's fit (ASCII)."""
+    fitted = solution.fit.model if solution.ok else None
+    unit = "arcsec" if solution.coords == "sky" else "px"
+    text = f"{_ascii(name) or 'track'}: model {model}->{fitted}" if model == "auto" and fitted else \
+        f"{_ascii(name) or 'track'}: model {model}"
+    text += f", {len(solution.usable)} positions in the fit"
+    if solution.outliers:
+        text += f", {len(solution.outliers)} outliers"
+    if solution.ok:
+        if solution.fit.sigma is not None:
+            text += f", residual sigma {solution.fit.sigma:.3f} {unit} per axis"
+        text += f", speed {_ascii(rate_text(solution, solution.fit.t0))}"
+    else:
+        text += ", no fit"
+    return text
+
+
+def table_notes(plugin: str, settings, extra=()) -> list[str]:
+    """``#`` lines after the data of a TXT export: what the columns mean (ASCII)."""
+    unit = "arcsec" if settings["coords"] == "sky" else "px"
+    return [
+        f"AstroView Lite {plugin} export, {datetime.now():%Y-%m-%d %H:%M:%S} local time",
+        "x, y, pred_x, pred_y: FITS pixels (from 1); ra_deg, dec_deg: from each frame's own WCS; "
+        f"residual_{unit}: distance from the track",
+        "time, mjd: mid-exposure in the header's time scale (keywords in time_source); time is in seconds when "
+        "the header gives no date; missing with equal spacing (time_source index)",
+        "status: click / auto (detected at the prediction) / manual (no source: the click itself) / predicted / "
+        "crossing (two targets found the same source; neither took it); in_fit: yes / no (unticked) / outlier",
+        "method: extract (sep.extract, then winpos) / winpos (from the prediction; peak, r50, fwhm, a, b, theta "
+        "and npix are not measured); flux, flux_err, snr: SEP aperture photometry; background, bkg_rms: local",
+        "read: astropy.io.ascii.read(path, format='commented_header', encoding='utf-8')",
+        *extra,
+    ]
+
+
+def save_table(context, caption: str, suggested: Path, columns, rows, notes) -> Path | None:
+    """Ask where to save and write CSV or TXT by the file's extension (CSV without one)."""
+    target = context.ask_save_path(caption, suggested, EXPORT_FILTER)
+    if target is None:
+        return None
+    if not target.suffix:
+        target = target.with_suffix(".csv")
+    fmt = "txt" if target.suffix.lower() == ".txt" else "csv"
+    try:
+        if fmt == "csv":
+            target.write_text(table_text(columns, rows, "csv"), encoding="utf-8-sig", newline="")
+        else:
+            target.write_text(table_text(columns, rows, "txt", notes), encoding="utf-8", newline="")
+    except OSError as exc:
+        context.toast(f"无法写入 {target.name}：{exc}")
+        return None
+    context.toast(f"已导出 {target.name}")
+    return target
+
+
 # --------------------------------------------------------------- the plugin
 
 class MovingTargetTracker:
@@ -943,6 +1191,7 @@ class MovingTargetTracker:
         self._fit_paths: tuple[Path, ...] = ()
         self.preview: Search | None = None  # winpos re-detection on the frame shown, when not fitted
         self.panel: TrackPanel | None = None
+        self.multi = None  # multi_target, which takes over M, Shift+M and the HUD while its mode is on
         self.hud = context.hud()
         self.hud.set_title(TITLE)
         self.hud.on_click(self.open_panel)
@@ -957,6 +1206,8 @@ class MovingTargetTracker:
         context.on_frame_changed(self._frame_changed)
         if callable(getattr(context, "on_files_changed", None)):
             context.on_files_changed(self._files_changed)
+        if callable(getattr(context, "on_plugins_changed", None)):
+            context.on_plugins_changed(self._plugins_changed)
         self.refresh()
         unsubscribe = centroid.subscribe_picks(self._on_sep_pick)
         parent = context.dialog_parent()
@@ -980,6 +1231,10 @@ class MovingTargetTracker:
             return
         self.settings = updated
         self.context.set_setting(SETTINGS_KEY, json.dumps(updated))
+        if self.multi_active:  # the settings are shared: multi_target applies them to its targets
+            self.hud_action.setChecked(updated["hud"])
+            self.multi.settings_changed(changed)
+            return
         if changed == {"link_sep_picks"}:
             if self.panel is not None and self.panel.isVisible():
                 self.panel.refresh()
@@ -1022,6 +1277,9 @@ class MovingTargetTracker:
 
     # ------------------------------------------------------------- marking
     def start_mark(self) -> None:
+        if self.multi_active:
+            self.multi.start_mark()
+            return
         if self.context.is_picking():
             self.context.cancel_pick()
             return
@@ -1042,13 +1300,13 @@ class MovingTargetTracker:
         return self._record_mark(frame, result) if result is not None else None
 
     def _on_sep_pick(self, frame, result) -> None:
-        if self.settings["link_sep_picks"] and result is not None and result.ok:
+        if not self.multi_active and self.settings["link_sep_picks"] and result is not None and result.ok:
             self._record_mark(frame, result)
 
     def _record_mark(self, frame, result) -> Position:
         if result.ok:
             position = Position(frame.path, result.x, result.y, "click", hdu=frame.hdu, plane=frame.plane,
-                                radius=result.radius(), snr=result.snr, r50=result.r50)
+                                radius=result.radius(), snr=result.snr, r50=result.r50, sep=sep_values(result))
         else:
             position = Position(frame.path, *result.click, "manual", hdu=frame.hdu, plane=frame.plane)
             self.context.toast(f"未找到源，按单击位置记录（{result.reason}）")
@@ -1115,7 +1373,7 @@ class MovingTargetTracker:
             return None
         result = found.result
         position = Position(path, result.x, result.y, "auto", hdu=hdu, plane=plane,
-                            radius=result.radius(), snr=result.snr, r50=result.r50)
+                            radius=result.radius(), snr=result.snr, r50=result.r50, sep=sep_values(result))
         return self._set_world(position, wcs)
 
     def _preview(self) -> Search | None:
@@ -1144,13 +1402,81 @@ class MovingTargetTracker:
         return found
 
     def _frame_changed(self) -> None:
+        if self.multi_active:
+            self._stand_down()
+            return
         self.solution = self._solve()
         self._detect_here()
         self.refresh()
 
     def _files_changed(self) -> None:
-        if self.context.files().paths != self._fit_paths:
+        if not self.multi_active and self.context.files().paths != self._fit_paths:
             self.refresh()
+
+    # ------------------------------------------------------- multi_target
+    def attach_multi(self, multi) -> None:
+        """Let multi_target take over marking, the panel and the HUD while its mode is on (1.4.0).
+
+        ``multi`` provides alive(), enter(carried), leave(), settings_changed(changed),
+        start_mark(), open_panel() and panel_visible(). The mode is remembered
+        in the setting "multi" (on by default).
+        """
+        self.multi = multi
+        if self.multi_active:
+            self._stand_down()
+            multi.enter(self._carry())
+        elif self.panel is not None and self.panel.isVisible():
+            self.panel.refresh()
+
+    @property
+    def multi_active(self) -> bool:
+        return self.multi is not None and self.settings["multi"] and self.multi.alive()
+
+    def _carry(self) -> tuple[dict, set]:
+        return {path: copy_position(p) for path, p in self.positions.items()}, set(self.dismissed)
+
+    def _stand_down(self) -> None:
+        """Hide this plugin's marks and HUD on the frame shown (multi_target draws its own)."""
+        if self.context.frame() is not None:
+            self.context.overlay().clear()
+        self.preview = None
+        self.hud.set_visible(False)
+        if self.panel is not None and self.panel.isVisible():
+            self.panel.close()
+
+    def set_multi(self, on: bool) -> bool:
+        """Switch to multi_target's targets or back to the single track; the positions go along.
+
+        On: the single track becomes one of the targets (the same one each time).
+        Off: the target selected there becomes the single track. An open panel
+        is replaced by the other mode's. False when multi_target is not there.
+        """
+        if self.multi is None or not self.multi.alive():
+            return False
+        if bool(on) == self.multi_active:
+            return True
+        self.settings = {**self.settings, "multi": bool(on)}
+        self.context.set_setting(SETTINGS_KEY, json.dumps(self.settings))
+        if on:
+            reopen = self.panel is not None and self.panel.isVisible()
+            self._stand_down()
+            self.multi.enter(self._carry())
+            if reopen:
+                self.multi.open_panel()
+        else:
+            reopen = self.multi.panel_visible()
+            carried = self.multi.leave()
+            positions, dismissed = carried if carried is not None else ({}, set())
+            self.positions = {path: copy_position(p) for path, p in positions.items()}
+            self.dismissed = set(dismissed)
+            self.refresh()
+            if reopen:
+                self.open_panel()
+        return True
+
+    def _plugins_changed(self) -> None:
+        if self.multi is not None and not self.multi.alive() and self.settings["multi"]:
+            self.refresh()  # multi_target was switched off: show the single track again
 
     def track_all(self) -> tuple[int, int]:
         """Detect the target on every file without one, nearest in time to the positions first."""
@@ -1214,6 +1540,9 @@ class MovingTargetTracker:
 
     # ------------------------------------------------------------- display
     def refresh(self) -> None:
+        if self.multi_active:
+            self._stand_down()
+            return
         self.solution = self._solve()
         self.preview = self._preview()
         self._draw()
@@ -1327,6 +1656,9 @@ class MovingTargetTracker:
             rows.append(("预测", f"{prediction.x + 1:.2f}, {prediction.y + 1:.2f}{error}"))
         if position is not None and solution.residuals and frame.path in solution.residuals:
             rows.append(("残差", f"{solution.residuals[frame.path]:.2f} {solution.unit}"))
+        flux = flux_text(position)
+        if flux is not None:
+            rows.append(("流量", flux))
         if self.preview is not None:
             if self.preview.ok:
                 found = self.preview.result
@@ -1366,6 +1698,9 @@ class MovingTargetTracker:
         self.hud_action.setChecked(self.settings["hud"])
 
     def open_panel(self) -> None:
+        if self.multi_active:
+            self.multi.open_panel()
+            return
         if self.panel is None:
             self.panel = TrackPanel(self, self.context.dialog_parent())
         self.panel.refresh()
@@ -1393,49 +1728,44 @@ class MovingTargetTracker:
         paths, listed = self.table_paths()
         return [self.table_row(path, i + 1 if i < listed else None) for i, path in enumerate(paths)]
 
-    def csv_text(self) -> str:
-        solution = self.solution
-        header = ["序号", "文件", "状态", "参与拟合", "时刻", "MJD", "时刻来源", "X", "Y", "RA_deg", "Dec_deg",
-                  "预测X", "预测Y", "预测误差_px", f"残差_{'arcsec' if solution.coords == 'sky' else 'px'}"]
-        lines = [",".join(header)]
+    def export_rows(self) -> tuple[list[Column], list]:
+        """Columns and (CSV, TXT) cells of every row of the table."""
+        columns = export_columns("arcsec" if self.solution.coords == "sky" else "px")
+        rows = []
         for row in self.rows():
-            position, prediction, time = row.position, row.prediction, row.time
-            status = self.status_text(position) if position else ("预测" if prediction else "")
-            has_time = time is not None and time.t is not None
-            mjd = _fixed(time.t / DAY, 9) if has_time and time.absolute else ""
-            lon = lat = None
-            if position is not None and position.lon is not None:
-                lon, lat = position.lon, position.lat
-            fields = [
-                row.number, str(row.path), status, self._in_fit_text(position) if position else "",
-                format_clock(time.t, time.absolute, full=True) if has_time else "",
-                mjd, (time.source if has_time else time.note) if time is not None else "等间隔",
-                _fixed(position.x + 1, 3) if position else "", _fixed(position.y + 1, 3) if position else "",
-                _fixed(lon, 7), _fixed(lat, 7),
-                _fixed(prediction.x + 1, 3) if prediction else "", _fixed(prediction.y + 1, 3) if prediction else "",
-                _fixed(prediction.error, 3) if prediction and prediction.error is not None else "",
-                _fixed(row.residual, 3),
-            ]
-            lines.append(",".join(_csv_field(f) for f in fields))
-        return "\r\n".join(lines) + "\r\n"
+            position = row.position
+            if position is not None:
+                key = self.status_key(position)
+                status = (self.status_text(position), STATUS_CODE[position.kind])
+                in_fit = (self._in_fit_text(position), {"excluded": "no", "outlier": "outlier"}.get(key, "yes"))
+            else:
+                status = ("预测", "predicted") if row.prediction else ("", "")
+                in_fit = ("", "")
+            rows.append(export_cells(row, status, in_fit))
+        return columns, rows
 
-    def export_csv(self) -> Path | None:
+    def export_notes(self) -> list[str]:
+        return table_notes("moving_target 1.4.0", self.settings,
+                           [fit_note("track", self.settings["model"], self.solution)])
+
+    def csv_text(self) -> str:
+        return table_text(*self.export_rows(), "csv")
+
+    def txt_text(self) -> str:
+        columns, rows = self.export_rows()
+        return table_text(columns, rows, "txt", self.export_notes())
+
+    def export_table(self) -> Path | None:
+        """Save the table as CSV or TXT, by the extension chosen."""
         if not self.positions:
             self.context.toast("轨迹中还没有目标位置")
             return None
         first = next(iter(self.positions))
-        target = self.context.ask_save_path("导出移动目标", first.parent / "moving_target.csv", "CSV 文件 (*.csv)")
-        if target is None:
-            return None
-        if not target.suffix:
-            target = target.with_suffix(".csv")
-        try:
-            target.write_text(self.csv_text(), encoding="utf-8-sig", newline="")
-        except OSError as exc:
-            self.context.toast(f"无法写入 {target.name}：{exc}")
-            return None
-        self.context.toast(f"已导出 {target.name}")
-        return target
+        columns, rows = self.export_rows()
+        return save_table(self.context, "导出移动目标", first.parent / "moving_target.csv", columns, rows,
+                          self.export_notes())
+
+    export_csv = export_table  # the name before TXT export (1.3.0)
 
 
 # ------------------------------------------------------------------- panel
@@ -1443,8 +1773,10 @@ class MovingTargetTracker:
 class TrackTableModel(QAbstractTableModel):
     """Expose the whole sequence, reading FITS headers and predicting positions only for requested rows."""
 
-    COLUMNS = ("序号", "文件", "时刻", "状态", "X", "Y", "残差", "拟合")
-    FIT_COLUMN = 7
+    COLUMNS = ("序号", "文件", "时刻", "状态", "X", "Y", "流量", "SNR", "FWHM", "残差", "拟合")
+    SEP_COLUMN = 6  # flux; its tooltip lists every SEP value
+    RESIDUAL_COLUMN = 9
+    FIT_COLUMN = 10
 
     def __init__(self, tracker: MovingTargetTracker, table: QTableView):
         super().__init__(table)
@@ -1505,8 +1837,9 @@ class TrackTableModel(QAbstractTableModel):
         else:
             status, x, y, color = "", "", "", None
         residual = f"{row.residual:.2f} {self.tracker.solution.unit}" if row.residual is not None else ""
-        cells = (time_text, status, x, y, residual)
-        self._cells[i] = cells, tip, color
+        flux, snr, fwhm, sep_tip = sep_cells(position)
+        cells = (time_text, status, x, y, flux, snr, fwhm, residual)
+        self._cells[i] = cells, tip, color, sep_tip
         return self._cells[i]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -1526,14 +1859,16 @@ class TrackTableModel(QAbstractTableModel):
                 return str(path)
             if column == 2:
                 return self._row_cells(i)[1]
+            if self.SEP_COLUMN <= column < self.RESIDUAL_COLUMN:
+                return self._row_cells(i)[3] or None
         elif role == Qt.ItemDataRole.UserRole and column == 1:
             return str(path)
         elif role == Qt.ItemDataRole.FontRole and path == self.current:
             return self._bold
-        elif role == Qt.ItemDataRole.TextAlignmentRole and column in (0, 4, 5, 6):
+        elif role == Qt.ItemDataRole.TextAlignmentRole and column in (0, 4, 5, 6, 7, 8, 9):
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         elif role == Qt.ItemDataRole.ForegroundRole:
-            if column in (3, 4, 5) or (column == 6 and path in self.tracker.positions):
+            if column in (3, 4, 5) or (column == self.RESIDUAL_COLUMN and path in self.tracker.positions):
                 return self._row_cells(i)[2]
         elif role == Qt.ItemDataRole.CheckStateRole and column == self.FIT_COLUMN:
             position = self.tracker.positions.get(path)
@@ -1662,7 +1997,7 @@ class TrackPanel(QDialog):
         header = self.table.horizontalHeader()
         header.setResizeContentsPrecision(16)  # bound width sampling even before the view is shown
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for column in (0, 2, 3, 4, 5, 6, 7):
+        for column in (0, *range(2, len(TrackTableModel.COLUMNS))):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         root.addWidget(self.table, 1)
 
@@ -1670,12 +2005,16 @@ class TrackPanel(QDialog):
         self.delete_button = QPushButton("删除所选目标", self)
         self.track_button = QPushButton("跟踪全部帧", self)
         self.track_button.setToolTip("不翻页，按时间由近及远逐帧在预测处检测，检测到的位置加入拟合")
-        self.export_button = QPushButton("导出 CSV…", self)
+        self.export_button = QPushButton("导出…", self)
+        self.export_button.setToolTip("保存为 CSV（Excel 等表格软件）或 TXT（空格分隔，可用 astropy、TOPCAT 读取），按扩展名区分")
         self.new_button = QPushButton("新轨迹", self)
+        self.mode_button = QPushButton("切换到多目标", self)
+        self.mode_button.setToolTip("改用多目标轨迹：本轨迹成为其中一个目标；M、Shift+M 和 HUD 随之改为多目标的")
         self.close_button = QPushButton("关闭", self)
         for button in (self.delete_button, self.track_button, self.export_button, self.new_button):
             buttons.addWidget(button)
         buttons.addStretch(1)
+        buttons.addWidget(self.mode_button)
         buttons.addWidget(self.close_button)
         root.addLayout(buttons)
 
@@ -1693,8 +2032,9 @@ class TrackPanel(QDialog):
         self.table.doubleClicked.connect(self._double_clicked)
         self.delete_button.clicked.connect(self.delete_selected)
         self.track_button.clicked.connect(tracker.track_all)
-        self.export_button.clicked.connect(tracker.export_csv)
+        self.export_button.clicked.connect(tracker.export_table)
         self.new_button.clicked.connect(self.new_track)
+        self.mode_button.clicked.connect(lambda: tracker.set_multi(True))
         self.close_button.clicked.connect(self.close)
         self._restore_position()
 
@@ -1765,6 +2105,7 @@ class TrackPanel(QDialog):
             self.note_label.setVisible(bool(notes))
             self.note_label.setStyleSheet("color: #e0a040;" if solution.notes else "color: #888888;")
             self.track_button.setEnabled(solution.ok)
+            self.mode_button.setVisible(tracker.multi is not None and tracker.multi.alive())
             self._refresh_table()
         finally:
             self._syncing = False
