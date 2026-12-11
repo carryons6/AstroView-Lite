@@ -7,8 +7,8 @@
    deployment and starts a normal instance; it claims the single-instance name.
 2. A normal launch with --new-window loads every plugin in the bundle. The
    bundle must contain the six core plugins; optional ones (hud_manager, 0.3.1+;
-   multi_target, 0.3.2+; image_stack, 0.3.3+) add their own actions and checks,
-   so older bundles can still be checked.
+   multi_target, 0.3.2+; image_stack, 0.3.3+; altaz_radec, 0.3.4+) add their own
+   actions and checks, so older bundles can still be checked.
 3. With the normal instance running, --safe-mode opens its own window, shows the
    image and loads no plugin.
 4. A plain second launch still hands its file to the running instance.
@@ -47,7 +47,12 @@ CORE_ACTIONS = {"导出显示图像…", "测量质心", "清除质心标记", "
                 "标记移动目标", "移动目标面板…", "移动目标 HUD"}
 OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"},
                     "multi_target": {"标记新目标", "多目标模式"},
-                    "image_stack": {"图像叠加…"}}
+                    "image_stack": {"图像叠加…"},
+                    "altaz_radec": {"解算赤经赤纬", "赤经赤纬设置…", "复制赤经赤纬", "清除赤经赤纬标记", "赤经赤纬 HUD"}}
+# The probe's star frame also carries a YaoAn-01 style alt-az pointing for altaz_radec.
+POINTING = {"AZIMUTH": 134.86404, "ELEVATIO": 34.61818, "DATE-OBS": "2026-12-08T06:46:24.661", "DATE-MOD": "MIDDLE",
+            "EXPTIME": 0.008, "TIMESYS": "UTC", "ANGRESX": 3.6, "ANGRESY": 3.6, "FILTER": "J",
+            "LONGITUD": 101.18167, "LATITUDE": 25.52694, "ALTITUDE": 2015.0}
 
 
 def run(exe: Path, args: list[str], env: dict, timeout: float = 90) -> tuple[int, float]:
@@ -77,7 +82,8 @@ def verify_import(exe, folder, env, portable, bundle, expected):
     return record
 
 
-def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False, image_stack=False):
+def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False, image_stack=False,
+               altaz_radec=False):
     """Drive the released plugins through Qt; compare their measurements to the checkout.
 
     With ``hud_manager`` or ``multi_target`` the bundle ships it, so the probe must also have checked it.
@@ -92,7 +98,9 @@ def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False
     wcs = WCS(naxis=2)
     wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
     wcs.wcs.crval, wcs.wcs.crpix, wcs.wcs.cdelt = [130., 23.], [46., 38.], [-0.001, 0.001]
-    fits.writeto(image, data, header=wcs.to_header())
+    header = wcs.to_header()
+    header.update(POINTING)
+    fits.writeto(image, data, header=header)
     driver = folder / "acceptance-drivers" / "hud_acceptance"
     driver.mkdir(parents=True)
     (driver / "plugin.json").write_text(json.dumps(dict(id="hud_acceptance", api_version=1,
@@ -112,6 +120,10 @@ def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False
         return {"ok": False, "exit": code, "probe": record, "error": "multi_target is bundled but was not checked"}
     if image_stack and not record.get("imageStack"):
         return {"ok": False, "exit": code, "probe": record, "error": "image_stack is bundled but was not checked"}
+    if altaz_radec:
+        if not record.get("altazRadec"):
+            return {"ok": False, "exit": code, "probe": record, "error": "altaz_radec is bundled but was not checked"}
+        verify_altaz(record["altazRadec"], fits.getheader(image))
     path = ROOT / "plugin-examples/sep_centroid/sep_centroid.py"
     spec = importlib.util.spec_from_file_location("hud_source_reference", path)
     core = importlib.util.module_from_spec(spec)
@@ -134,6 +146,26 @@ def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False
             if frozen[name] != value:
                 raise AssertionError(f"{label}.{name}: frozen={frozen[name]!r}, source={value!r}")
     return {"ok": True, "matchesSource": True, "probe": record}
+
+
+def verify_altaz(frozen: dict, header) -> None:
+    """The frozen solve of the star equals the checkout's: same pointing, Astropy and bundled IERS table."""
+    modules = {}
+    for name in ("moving_target", "altaz_radec"):
+        spec = importlib.util.spec_from_file_location(f"{name}_reference", ROOT / "plugin-examples" / name / f"{name}.py")
+        modules[name] = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = modules[name]
+        spec.loader.exec_module(modules[name])
+    mt, az = modules["moving_target"], modules["altaz_radec"]
+    pointing = az.read_pointing(mt.Cards(header), az.check_settings({}), frame_time=mt.auto_time)
+    horizontal = pointing.horizontal(frozen["x"], frozen["y"])
+    ra, dec, status = az.equatorial([pointing], [horizontal[0]], [horizontal[1]])
+    np.testing.assert_allclose(horizontal, (frozen["az"], frozen["el"]), atol=1e-10, rtol=0)
+    offset = az.separation(float(ra[0]), float(dec[0]), frozen["ra"], frozen["dec"])
+    if offset > 1e-3 or int(status[0]) != frozen["status"]:
+        raise AssertionError(f"altaz_radec: frozen ({frozen['ra']}, {frozen['dec']}) is {offset:.2e} arcsec from source")
+    crval = az.pointing_wcs([pointing])[0].wcs.crval
+    np.testing.assert_allclose(frozen["wcsCrval"], crval, atol=1e-9, rtol=0)
 
 
 def main() -> int:
@@ -212,7 +244,8 @@ def main() -> int:
             result["hudMeasurement"] = verify_hud(exe, folder, env, (args.evidence or (folder/"screens")).resolve(),
                                                   hud_manager="hud_manager" in bundled,
                                                   multi_target="multi_target" in bundled,
-                                                  image_stack="image_stack" in bundled)
+                                                  image_stack="image_stack" in bundled,
+                                                  altaz_radec="altaz_radec" in bundled)
         finally:
             if primary is not None and primary.poll() is None:
                 primary.terminate()

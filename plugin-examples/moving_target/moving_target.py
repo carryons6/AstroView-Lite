@@ -21,6 +21,11 @@ service (1.3.0): multi_target fits each of its targets with :func:`solve`,
 installed it takes over M, Shift+M and the HUD while its mode is on (1.4.0,
 :meth:`MovingTargetTracker.attach_multi`); the user can switch back to the
 single track, and the positions go along.
+
+Frames without a celestial WCS of their own take the one altaz_radec derives
+from the telescope's alt-az pointing, when that plugin is installed (1.5.0):
+positions then get their RA/Dec, and azimuth and elevation, and the track can
+be fitted on the sky.
 """
 from __future__ import annotations
 
@@ -81,7 +86,7 @@ CLIP_RANGE = (2.5, 10.0)
 CLIP_FLOOR = 1e-3  # smallest scale for clipping, so exact data is not clipped
 RAYLEIGH_MEDIAN = 1.1774  # median distance / per-axis σ for 2-D Gaussian scatter
 ROBUST_ROUNDS = 6
-COORDS = (("pixel", "像素（各帧已对齐）"), ("sky", "天球（按各帧 WCS）"))
+COORDS = (("pixel", "像素（各帧已对齐）"), ("sky", "天球（按各帧 WCS 或地平式指向）"))
 TIME_MODES = (("auto", "自动（头信息）"), ("key", "指定关键字"), ("index", "等间隔（按帧序号）"))
 MEANINGS = (("start", "曝光开始"), ("mid", "曝光中点"), ("end", "曝光结束"))
 UNITS = (("auto", "自动"), ("iso", "ISO 日期"), ("mjd", "MJD"), ("jd", "JD"), ("s", "秒"))
@@ -94,6 +99,7 @@ DEFAULTS = {
     "multi": True,  # with multi_target installed: its mode (several targets) is on
 }
 _CHOICES = {"model": MODELS, "coords": COORDS, "time_mode": TIME_MODES, "time_meaning": MEANINGS, "time_unit": UNITS}
+TIME_KEYS = {"time_mode", "time_key", "time_meaning", "time_unit", "exposure_key"}
 
 COLORS = {"click": "#33dd55", "auto": "#4fc3f7", "manual": "#ffd54f", "excluded": "#8c8c8c", "outlier": "#ff5252"}
 PREDICTION_COLOR = "#ffaa28"
@@ -626,6 +632,23 @@ def pixel_scale(wcs) -> float | None:
     return scale if math.isfinite(scale) and scale > 0 else None
 
 
+def format_ra(degrees: float) -> str:
+    """Right ascension as hh:mm:ss.ss."""
+    centiseconds = round((degrees % 360.0) / 15.0 * 360000) % (24 * 360000)
+    h, rest = divmod(centiseconds, 360000)
+    m, s = divmod(rest, 6000)
+    return f"{h:02d}:{m:02d}:{s // 100:02d}.{s % 100:02d}"
+
+
+def format_dec(degrees: float) -> str:
+    """Declination as ±dd:mm:ss.s."""
+    sign = "-" if degrees < 0 else "+"
+    deciseconds = round(abs(degrees) * 36000)
+    d, rest = divmod(deciseconds, 36000)
+    m, s = divmod(rest, 600)
+    return f"{sign}{d:02d}:{m:02d}:{s // 10:02d}.{s % 10}"
+
+
 @dataclass
 class Position:
     """The target on one file. ``kind``: "click" (SEP centroid of a click), "manual" (the click itself,
@@ -644,10 +667,50 @@ class Position:
     snr: float | None = None
     r50: float | None = None  # half-light radius SEP measured, sizes the winpos window on other frames
     sep: dict | None = None  # SEP values (see sep_values); None for a click without a source
+    az: float | None = None  # the target's azimuth and elevation (degrees), when lon/lat come from an alt-az
+    el: float | None = None  # pointing (altaz_radec, 1.5.0)
 
 
 def copy_position(position: Position) -> Position:
     return replace(position, sep=dict(position.sep) if position.sep else None)
+
+
+def set_world(position: Position, wcs) -> Position:
+    """Fill in the celestial position of ``position`` from its frame's ``wcs`` (None: no celestial position).
+
+    A WCS altaz_radec derived from an alt-az pointing carries it as ``wcs.altaz``;
+    the target's azimuth and elevation then come from there (1.5.0).
+    """
+    sky = pixel_to_sky(wcs, position.x, position.y) if wcs is not None else None
+    position.lon, position.lat = sky if sky is not None else (None, None)
+    pointing = getattr(wcs, "altaz", None) if sky is not None else None
+    horizontal = pointing.horizontal(position.x, position.y) if pointing is not None else None
+    position.az, position.el = horizontal if horizontal is not None else (None, None)
+    return position
+
+
+SKY_SOURCE = {"altaz": ("地平式指向", "altaz"), "wcs": ("WCS", "wcs"), "": ("", "")}
+
+
+def sky_source(position: Position | None) -> str:
+    """"altaz" (from the alt-az pointing), "wcs" (the frame's own WCS) or "" (no celestial position)."""
+    if position is None or position.lon is None:
+        return ""
+    return "altaz" if position.az is not None else "wcs"
+
+
+def sky_cells(position: Position | None) -> tuple[str, str]:
+    """The table's RA/Dec cell and its tooltip."""
+    source = sky_source(position)
+    if not source:
+        return "", ""
+    text = f"{format_ra(position.lon)} {format_dec(position.lat)}"
+    if source == "altaz":
+        tip = (f"RA {position.lon:.6f}° · Dec {position.lat:+.6f}°（ICRS）\n"
+               f"目标方位 {position.az:.5f}° · 高度 {position.el:.5f}°\n来源：帧头地平式指向（地平式赤经赤纬插件）")
+    else:
+        tip = f"RA {position.lon:.6f}° · Dec {position.lat:+.6f}°\n来源：帧头 WCS"
+    return text, tip
 
 
 @dataclass(frozen=True)
@@ -878,10 +941,16 @@ def read_plane(path: Path, hdu: int | None, plane: int = 0) -> tuple[np.ndarray,
 
 
 class HeaderCache:
-    """Headers (and WCS) of the sequence's files, read once per file version."""
+    """Headers (and WCS) of the sequence's files, read once per file version.
 
-    def __init__(self):
+    ``pointing`` (1.5.0) returns the altaz_radec service, or None while it is not
+    installed: files whose header has no celestial WCS then get the one it derives
+    from the telescope's alt-az pointing, kept until its ``key()`` changes.
+    """
+
+    def __init__(self, pointing: Callable[[], object] | None = None):
         self._entries: dict = {}
+        self._pointing = pointing
 
     def _entry(self, path: Path, hdu: int | None):
         try:
@@ -901,12 +970,48 @@ class HeaderCache:
         return entry["cards"][0] if entry is not None and entry["cards"] is not None else None
 
     def wcs(self, path: Path, hdu: int | None):
+        """The file's celestial WCS: its header's, else one from its alt-az pointing; None without either."""
         entry = self._entry(path, hdu)
         if entry is None or entry["cards"] is None:
             return None
         if "wcs" not in entry:
             entry["wcs"] = celestial_wcs(entry["cards"][0].image)
-        return entry["wcs"]
+        if entry["wcs"] is not None:
+            return entry["wcs"]
+        service = self.pointing_service()
+        if service is None:
+            return None
+        key = service.key()
+        if entry.get("pointing_key") != key:
+            entry["pointing_wcs"], entry["pointing_key"] = service.wcs(entry["cards"][0]), key
+        return entry["pointing_wcs"]
+
+    def prefetch(self, paths, hdu: int | None) -> None:
+        """Derive the alt-az WCS of many files in one go (one Astropy call), before working through them."""
+        service = self.pointing_service()
+        if service is None:
+            return
+        key, todo = service.key(), []
+        for path in paths:
+            entry = self._entry(path, hdu)
+            if entry is None or entry["cards"] is None:
+                continue
+            if "wcs" not in entry:
+                entry["wcs"] = celestial_wcs(entry["cards"][0].image)
+            if entry["wcs"] is None and entry.get("pointing_key") != key:
+                todo.append(entry)
+        if todo:
+            for entry, wcs in zip(todo, service.wcs_many([e["cards"][0] for e in todo])):
+                entry["pointing_wcs"], entry["pointing_key"] = wcs, key
+
+    def pointing_service(self):
+        if self._pointing is None:
+            return None
+        try:
+            return self._pointing()
+        except Exception:
+            LOG.debug("无法取得地平式指向服务", exc_info=True)
+            return None
 
     def clear(self):
         self._entries.clear()
@@ -1019,7 +1124,8 @@ def export_columns(unit: str) -> list[Column]:
         Column("序号", "frame"), Column("文件", "file", False), Column("状态", "status", False),
         Column("参与拟合", "in_fit", False), Column("时刻", "time", False), Column("MJD", "mjd"),
         Column("时刻来源", "time_source", False), Column("X", "x"), Column("Y", "y"),
-        Column("RA_deg", "ra_deg"), Column("Dec_deg", "dec_deg"), Column("预测X", "pred_x"),
+        Column("RA_deg", "ra_deg"), Column("Dec_deg", "dec_deg"), Column("方位角_deg", "az_deg"),
+        Column("高度角_deg", "el_deg"), Column("天球坐标来源", "sky_source", False), Column("预测X", "pred_x"),
         Column("预测Y", "pred_y"), Column("预测误差_px", "pred_err_px"), Column(f"残差_{unit}", f"residual_{unit}"),
         Column("检测方式", "method", False), Column("流量", "flux"), Column("流量误差", "flux_err"),
         Column("SNR", "snr"), Column("峰值", "peak"), Column("背景", "background"), Column("背景rms", "bkg_rms"),
@@ -1050,14 +1156,14 @@ def export_cells(row, status: tuple[str, str], in_fit: tuple[str, str]) -> list[
     else:
         source = (time.note, "none")
     sep = (position.sep or {}) if position is not None else {}
-    lon = lat = None
+    lon = lat = az = el = None
     if position is not None and position.lon is not None:
-        lon, lat = position.lon, position.lat
+        lon, lat, az, el = position.lon, position.lat, position.az, position.el
     return [
         same("" if row.number is None else str(row.number)), same(str(row.path)), status, in_fit, moment,
         number(time.t / DAY if has_time and time.absolute else None, ".9f"), source,
         number(position.x + 1 if position else None, ".3f"), number(position.y + 1 if position else None, ".3f"),
-        number(lon, ".7f"), number(lat, ".7f"),
+        number(lon, ".7f"), number(lat, ".7f"), number(az, ".6f"), number(el, ".6f"), SKY_SOURCE[sky_source(position)],
         number(prediction.x + 1 if prediction else None, ".3f"), number(prediction.y + 1 if prediction else None, ".3f"),
         number(prediction.error if prediction else None, ".3f"), number(row.residual, ".3f"),
         (METHOD_TEXT.get(sep.get("method"), ""), sep.get("method", "")),
@@ -1142,8 +1248,10 @@ def table_notes(plugin: str, settings, extra=()) -> list[str]:
     unit = "arcsec" if settings["coords"] == "sky" else "px"
     return [
         f"AstroView Lite {plugin} export, {datetime.now():%Y-%m-%d %H:%M:%S} local time",
-        "x, y, pred_x, pred_y: FITS pixels (from 1); ra_deg, dec_deg: from each frame's own WCS; "
-        f"residual_{unit}: distance from the track",
+        "x, y, pred_x, pred_y: FITS pixels (from 1); ra_deg, dec_deg: from each frame's own WCS (sky_source wcs) "
+        "or, without one, ICRS from its alt-az pointing (sky_source altaz; az_deg, el_deg: the target's azimuth "
+        f"from north through east and elevation, as the header gives the pointing); residual_{unit}: distance from "
+        "the track",
         "time, mjd: mid-exposure in the header's time scale (keywords in time_source); time is in seconds when "
         "the header gives no date; missing with equal spacing (time_source index)",
         "status: click / auto (detected at the prediction) / manual (no source: the click itself) / predicted / "
@@ -1153,6 +1261,17 @@ def table_notes(plugin: str, settings, extra=()) -> list[str]:
         "read: astropy.io.ascii.read(path, format='commented_header', encoding='utf-8')",
         *extra,
     ]
+
+
+def pointing_notes(service, positions) -> list[str]:
+    """altaz_radec's ``#`` lines when some of ``positions`` were placed on the sky from an alt-az pointing."""
+    if service is None or not any(p.az is not None for p in positions):
+        return []
+    try:
+        return [str(line) for line in service.notes()]
+    except Exception:
+        LOG.debug("无法取得地平式指向的说明", exc_info=True)
+        return []
 
 
 def save_table(context, caption: str, suggested: Path, columns, rows, notes) -> Path | None:
@@ -1186,7 +1305,7 @@ class MovingTargetTracker:
         self.settings = self._read_settings()
         self.positions: dict[Path, Position] = {}
         self.dismissed: set[Path] = set()  # files whose target the user removed: not detected again
-        self.headers = HeaderCache()
+        self.headers = HeaderCache(self.pointing_service)
         self.solution: Solution | None = None
         self._fit_paths: tuple[Path, ...] = ()
         self.preview: Search | None = None  # winpos re-detection on the frame shown, when not fitted
@@ -1240,6 +1359,8 @@ class MovingTargetTracker:
                 self.panel.refresh()
             return
         self.hud_action.setChecked(updated["hud"])
+        if changed & TIME_KEYS:  # altaz_radec converts at the exposure times these settings give
+            self.update_world(self.positions.values())
         self.solution = self._solve()
         self._detect_here()  # a new prediction, method or radius: try the frame shown again (自动优化 only)
         self.refresh()
@@ -1259,9 +1380,30 @@ class MovingTargetTracker:
 
     def wcs_of(self, path: Path):
         frame = self.context.frame()
-        if frame is not None and frame.path == path and frame.is_fits:
+        if frame is not None and frame.path == path and frame.is_fits and frame.wcs is not None:
             return frame.wcs
         return self.headers.wcs(path, self._hdu_of(path))
+
+    def pointing_service(self):
+        """altaz_radec, when installed and running: WCS from the alt-az pointing of frames without one (1.5.0)."""
+        try:
+            service = self.context.service("altaz_radec")
+        except LookupError:
+            return None
+        alive = getattr(service, "alive", None)
+        return service if callable(getattr(service, "wcs", None)) and (alive is None or alive()) else None
+
+    def frame_wcs(self, frame):
+        """The celestial WCS of ``frame`` (a FrameView): its header's, else one from its alt-az pointing."""
+        if frame is None or not frame.is_fits:
+            return None
+        if frame.wcs is not None:
+            return frame.wcs
+        return self.headers.wcs(frame.path, frame.hdu)
+
+    def fit_wcs(self, frame):
+        """What predictions on ``frame`` need: its WCS on the sky, nothing in pixels (saves deriving one)."""
+        return self.frame_wcs(frame) if self.settings["coords"] == "sky" else None
 
     def _solve(self) -> Solution:
         self._fit_paths = self.context.files().paths
@@ -1271,9 +1413,37 @@ class MovingTargetTracker:
         return search_radius(prediction, self.settings["radius"])
 
     def _set_world(self, position: Position, wcs) -> Position:
-        sky = pixel_to_sky(wcs, position.x, position.y) if wcs is not None else None
-        position.lon, position.lat = sky if sky is not None else (None, None)
-        return position
+        return set_world(position, wcs)
+
+    def update_world(self, positions) -> int:
+        """Convert ``positions`` again after altaz_radec's settings (or the exposure times) changed.
+
+        Only positions from an alt-az pointing, or without a celestial position,
+        are touched; a frame's own WCS does not change. Returns how many changed.
+        """
+        todo = [p for p in positions if p.az is not None or p.lon is None]
+        for hdu in {p.hdu for p in todo}:
+            self.headers.prefetch([p.path for p in todo if p.hdu == hdu], hdu)
+        changed = 0
+        for position in todo:
+            wcs = self.headers.wcs(position.path, position.hdu)
+            if wcs is not None or position.az is not None:
+                before = (position.lon, position.lat)
+                set_world(position, wcs)
+                changed += (position.lon, position.lat) != before
+        return changed
+
+    def pointing_changed(self) -> None:
+        """altaz_radec's orientation, scale, site or refraction changed: follow it (1.5.0)."""
+        if self.multi_active:
+            follow = getattr(self.multi, "pointing_changed", None)
+            if callable(follow):
+                follow()
+            return
+        self.update_world(self.positions.values())
+        self.solution = self._solve()
+        self._detect_here()
+        self.refresh()
 
     # ------------------------------------------------------------- marking
     def start_mark(self) -> None:
@@ -1310,7 +1480,7 @@ class MovingTargetTracker:
         else:
             position = Position(frame.path, *result.click, "manual", hdu=frame.hdu, plane=frame.plane)
             self.context.toast(f"未找到源，按单击位置记录（{result.reason}）")
-        self.positions[frame.path] = self._set_world(position, frame.wcs)
+        self.positions[frame.path] = self._set_world(position, self.frame_wcs(frame))
         self.dismissed.discard(frame.path)
         self.refresh()
         return position
@@ -1386,7 +1556,7 @@ class MovingTargetTracker:
         if (not self.settings["winpos"] or frame is None or not frame.is_fits
                 or frame.data is None or frame.path in self.positions or frame.path in self.dismissed):
             return None
-        prediction = predict(self.solution, frame.path, frame.wcs)
+        prediction = predict(self.solution, frame.path, self.fit_wcs(frame))
         return self.search(frame.data, prediction) if prediction is not None else None
 
     def _detect_here(self) -> Position | None:
@@ -1395,7 +1565,7 @@ class MovingTargetTracker:
                 or frame.path in self.positions or frame.path in self.dismissed
                 or self.solution is None or not self.solution.ok):
             return None
-        found = self._detect(frame.path, frame.data, frame.wcs, frame.hdu, frame.plane)
+        found = self._detect(frame.path, frame.data, self.frame_wcs(frame), frame.hdu, frame.plane)
         if found is not None:
             self.positions[frame.path] = found
             self.solution = self._solve()
@@ -1493,6 +1663,7 @@ class MovingTargetTracker:
         if not todo:
             self.context.toast("所有帧都已有目标位置")
             return 0, 0
+        self.headers.prefetch(todo, hdu)  # alt-az WCS of every frame in one Astropy call
         progress = QProgressDialog("正在逐帧检测移动目标…", "停止", 0, len(todo), self.context.dialog_parent())
         progress.setWindowTitle(TITLE)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -1561,7 +1732,7 @@ class MovingTargetTracker:
         start, stop = min(times), max(times)
         if stop <= start:
             return []
-        wcs = frame.wcs
+        wcs = self.fit_wcs(frame)
         points = []
         for t in np.linspace(start, stop, TRACK_SAMPLES):
             point = solution.point(float(t), wcs)
@@ -1596,18 +1767,19 @@ class MovingTargetTracker:
         if not frame.is_fits:
             return
         solution = self.solution
+        wcs = self.fit_wcs(frame)
         if solution.ok:
             points = self._track_points(frame)
             if len(points) >= 2:
                 overlay.add_line(points, TRACK_COLOR, 1.2)
         for position in self._other_marks(frame.path):
-            point = self._on_frame(position, frame.wcs)
+            point = self._on_frame(position, wcs)
             if point is not None:
                 overlay.add_circle(*point, 1.0, OTHER_COLOR, 1.0)
         if self.preview is not None and self.preview.ok:
             found = self.preview.result
             overlay.add_circle(found.x, found.y, found.radius(), COLORS["auto"], 1.5, dashed=True)
-        prediction = predict(solution, frame.path, frame.wcs)
+        prediction = predict(solution, frame.path, wcs)
         if prediction is not None:
             overlay.add_circle(prediction.x, prediction.y, self.search_radius(prediction), PREDICTION_COLOR, 1.2,
                                dashed=True)
@@ -1641,7 +1813,7 @@ class MovingTargetTracker:
             rows.append(("本帧", "没有图像"))
             return rows
         position = self.positions.get(frame.path)
-        prediction = predict(solution, frame.path, frame.wcs)
+        prediction = predict(solution, frame.path, self.fit_wcs(frame))
         if position is not None:
             status = self.status_text(position)
         elif prediction is not None:
@@ -1651,6 +1823,8 @@ class MovingTargetTracker:
         rows.append(("本帧", status))
         if position is not None:
             rows.append(("位置", f"{position.x + 1:.2f}, {position.y + 1:.2f}"))
+            if position.lon is not None:
+                rows.append(("赤经赤纬", sky_cells(position)[0]))
         if prediction is not None:
             error = f" ± {prediction.error:.2f}" if prediction.error is not None else ""
             rows.append(("预测", f"{prediction.x + 1:.2f}, {prediction.y + 1:.2f}{error}"))
@@ -1745,8 +1919,9 @@ class MovingTargetTracker:
         return columns, rows
 
     def export_notes(self) -> list[str]:
-        return table_notes("moving_target 1.4.0", self.settings,
-                           [fit_note("track", self.settings["model"], self.solution)])
+        return table_notes("moving_target 1.5.0", self.settings,
+                           [fit_note("track", self.settings["model"], self.solution)]
+                           + pointing_notes(self.pointing_service(), self.positions.values()))
 
     def csv_text(self) -> str:
         return table_text(*self.export_rows(), "csv")
@@ -1773,10 +1948,11 @@ class MovingTargetTracker:
 class TrackTableModel(QAbstractTableModel):
     """Expose the whole sequence, reading FITS headers and predicting positions only for requested rows."""
 
-    COLUMNS = ("序号", "文件", "时刻", "状态", "X", "Y", "流量", "SNR", "FWHM", "残差", "拟合")
+    COLUMNS = ("序号", "文件", "时刻", "状态", "X", "Y", "流量", "SNR", "FWHM", "残差", "赤经 赤纬", "拟合")
     SEP_COLUMN = 6  # flux; its tooltip lists every SEP value
     RESIDUAL_COLUMN = 9
-    FIT_COLUMN = 10
+    SKY_COLUMN = 10  # RA/Dec of the position (1.5.0); its tooltip adds degrees, azimuth and elevation
+    FIT_COLUMN = 11
 
     def __init__(self, tracker: MovingTargetTracker, table: QTableView):
         super().__init__(table)
@@ -1838,8 +2014,9 @@ class TrackTableModel(QAbstractTableModel):
             status, x, y, color = "", "", "", None
         residual = f"{row.residual:.2f} {self.tracker.solution.unit}" if row.residual is not None else ""
         flux, snr, fwhm, sep_tip = sep_cells(position)
-        cells = (time_text, status, x, y, flux, snr, fwhm, residual)
-        self._cells[i] = cells, tip, color, sep_tip
+        sky, sky_tip = sky_cells(position)
+        cells = (time_text, status, x, y, flux, snr, fwhm, residual, sky)
+        self._cells[i] = cells, tip, color, sep_tip, sky_tip
         return self._cells[i]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -1861,6 +2038,8 @@ class TrackTableModel(QAbstractTableModel):
                 return self._row_cells(i)[1]
             if self.SEP_COLUMN <= column < self.RESIDUAL_COLUMN:
                 return self._row_cells(i)[3] or None
+            if column == self.SKY_COLUMN:
+                return self._row_cells(i)[4] or None
         elif role == Qt.ItemDataRole.UserRole and column == 1:
             return str(path)
         elif role == Qt.ItemDataRole.FontRole and path == self.current:
@@ -1906,7 +2085,7 @@ class TrackPanel(QDialog):
             self._file_timer.timeout.connect(tracker._files_changed)
         self.setWindowTitle(TITLE)
         self.setModal(False)
-        self.resize(640, 600)
+        self.resize(800, 600)
         root = QVBoxLayout(self)
 
         model_box = QGroupBox("轨迹模型", self)

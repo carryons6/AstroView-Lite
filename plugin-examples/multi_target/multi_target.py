@@ -19,6 +19,11 @@ target's search radius on a frame where it has no position yet. After
 tracking every frame, positions far off their target's track are taken out
 (or given to the target they fit) and the frame is searched again.
 
+Frames without a celestial WCS of their own take the one altaz_radec derives
+from the alt-az pointing, through moving_target's header cache (1.2.0): each
+position then has its RA/Dec, azimuth and elevation, and tracks can be fitted
+on the sky.
+
 Pixel positions are zero-based pixel centres, as in the plugin API.
 """
 from __future__ import annotations
@@ -225,7 +230,7 @@ class MultiTargetTracker:
         self.active: Target | None = None
         self.linked: Target | None = None  # the target that goes to and comes from the single track
         self._serial = 0
-        self.headers = m.HeaderCache()
+        self.headers = m.HeaderCache(single.pointing_service)  # alt-az WCS where a frame has none (1.2.0)
         self._times: dict = {}  # Path -> FrameTime, until the frame, the file list or the settings change
         self._fit_paths: tuple[Path, ...] = ()
         self._crossed: set = set()
@@ -286,6 +291,8 @@ class MultiTargetTracker:
         """moving_target's settings changed while this mode is on."""
         if changed - {"link_sep_picks", "hud", "model", "multi"}:  # predictions or detection changed
             self._times.clear()
+            if changed & self.m.TIME_KEYS:  # altaz_radec converts at these exposure times
+                self.single.update_world(self.all_positions())
             self._solve_all()
             self._detect_here()
         self.refresh()
@@ -363,9 +370,21 @@ class MultiTargetTracker:
 
     def wcs_of(self, path: Path):
         frame = self.context.frame()
-        if frame is not None and frame.path == path and frame.is_fits:
+        if frame is not None and frame.path == path and frame.is_fits and frame.wcs is not None:
             return frame.wcs
         return self.headers.wcs(path, self._hdu_of(path))
+
+    def frame_wcs(self, frame):
+        """The celestial WCS of ``frame``: its header's, else one from its alt-az pointing (altaz_radec)."""
+        if frame is None or not frame.is_fits:
+            return None
+        if frame.wcs is not None:
+            return frame.wcs
+        return self.headers.wcs(frame.path, frame.hdu)
+
+    def fit_wcs(self, frame):
+        """What predictions on ``frame`` need: its WCS on the sky, nothing in pixels."""
+        return self.frame_wcs(frame) if self.settings["coords"] == "sky" else None
 
     def _solve(self, target: Target):
         settings = {**self.settings, "model": target.model}
@@ -379,9 +398,20 @@ class MultiTargetTracker:
             self._solve(target)
 
     def _set_world(self, position, wcs):
-        sky = self.m.pixel_to_sky(wcs, position.x, position.y) if wcs is not None else None
-        position.lon, position.lat = sky if sky is not None else (None, None)
-        return position
+        return self.m.set_world(position, wcs)
+
+    def all_positions(self) -> list:
+        return [p for target in self.targets for p in target.positions.values()]
+
+    def pointing_changed(self) -> None:
+        """altaz_radec's settings changed: convert the positions it placed again, and fit anew."""
+        if not self.on:
+            return
+        self.single.update_world(self.all_positions())
+        self._times.clear()
+        self._solve_all()
+        self._detect_here()
+        self.refresh()
 
     def prediction(self, target: Target, path: Path, wcs=None):
         solution = target.solution
@@ -531,8 +561,9 @@ class MultiTargetTracker:
             return
         path, point = frame.path, (result.x, result.y)
         gated = []
+        wcs = self.fit_wcs(frame)
         for target in self.targets:
-            prediction = self.prediction(target, path, frame.wcs)
+            prediction = self.prediction(target, path, wcs)
             if prediction is not None and math.hypot(point[0] - prediction.x, point[1] - prediction.y) <= \
                     self.m.search_radius(prediction, self.settings["radius"]):
                 gated.append(target)
@@ -554,7 +585,7 @@ class MultiTargetTracker:
         position = self.m.Position(path, result.x, result.y, "click", hdu=frame.hdu, plane=frame.plane,
                                    radius=result.radius(), snr=result.snr, r50=result.r50,
                                    sep=self.m.sep_values(result))
-        target.positions[path] = self._set_world(position, frame.wcs)
+        target.positions[path] = self._set_world(position, self.frame_wcs(frame))
         target.dismissed.discard(path)
         target.crossings.pop(path, None)
         self.active = target
@@ -563,8 +594,9 @@ class MultiTargetTracker:
     def _nearest(self, target: Target, frame, point) -> float | None:
         """Distance on the frame shown from ``point`` to the nearest of ``target``'s positions."""
         distances = []
+        wcs = self.fit_wcs(frame)
         for position in target.positions.values():
-            here = self._on_frame(position, frame.wcs)
+            here = self._on_frame(position, wcs)
             if here is not None:
                 distances.append(math.hypot(point[0] - here[0], point[1] - here[1]))
         return min(distances) if distances else None
@@ -573,12 +605,13 @@ class MultiTargetTracker:
         """The target a source at ``point`` belongs to: the one whose search radius it falls in, else the user's
         choice (nearest first). NEW for a new target, None when cancelled."""
         gated, options, holder = [], [], None
+        wcs = self.fit_wcs(frame)
         for target in self.targets:
             held = target.positions.get(frame.path)
             same = held is not None and self._same_source(point, (held.x, held.y), r50, target)
             if same:
                 holder = target
-            prediction = self.prediction(target, frame.path, frame.wcs)
+            prediction = self.prediction(target, frame.path, wcs)
             if prediction is not None:
                 distance = math.hypot(point[0] - prediction.x, point[1] - prediction.y)
                 radius = self.m.search_radius(prediction, self.settings["radius"])
@@ -653,7 +686,7 @@ class MultiTargetTracker:
                                        sep=self.m.sep_values(result))
         else:
             position = self.m.Position(path, *result.click, "manual", hdu=frame.hdu, plane=frame.plane)
-        target.positions[path] = self._set_world(position, frame.wcs)
+        target.positions[path] = self._set_world(position, self.frame_wcs(frame))
         target.dismissed.discard(path)
         target.crossings.pop(path, None)
         self.active = target
@@ -734,7 +767,8 @@ class MultiTargetTracker:
         found = 0
         for target in list(self.targets):
             if self._needs(target, frame.path):
-                found += self._try(target, frame.path, frame.data, frame.wcs, frame.hdu, frame.plane) == "found"
+                found += self._try(target, frame.path, frame.data, self.frame_wcs(frame), frame.hdu,
+                                   frame.plane) == "found"
         return found
 
     def _previews(self) -> dict:
@@ -743,9 +777,10 @@ class MultiTargetTracker:
         if not self.settings["winpos"] or frame is None or not frame.is_fits or frame.data is None:
             return {}
         previews = {}
+        wcs = self.fit_wcs(frame)
         for target in self.targets:
             if target.visible and self._needs(target, frame.path):
-                prediction = self.prediction(target, frame.path, frame.wcs)
+                prediction = self.prediction(target, frame.path, wcs)
                 if prediction is not None:
                     previews[target] = self.search(target, frame.data, prediction)
         return previews
@@ -788,6 +823,7 @@ class MultiTargetTracker:
             hdu, plane = next((p.hdu for t in self.targets for p in t.positions.values()), None), 0
         paths = self.context.files().paths
         queues = {t: _Queue(p for p in paths if p not in t.positions and p not in t.dismissed) for t in ready}
+        self.headers.prefetch({p for q in queues.values() for p in q.paths}, hdu)  # alt-az WCS in one go
         total = sum(len(q.paths) for q in queues.values())
         self._crossed, self._added = set(), []
         cache = FrameCache(lambda path: self._read(path, hdu, plane))
@@ -979,8 +1015,9 @@ class MultiTargetTracker:
         if stop <= start:
             return []
         points = []
+        wcs = self.fit_wcs(frame)
         for t in np.linspace(start, stop, self.m.TRACK_SAMPLES):
-            point = solution.point(float(t), frame.wcs)
+            point = solution.point(float(t), wcs)
             if point is not None and abs(point[0]) < 1e6 and abs(point[1]) < 1e6:
                 points.append(point)
         return points
@@ -1003,6 +1040,7 @@ class MultiTargetTracker:
         if not frame.is_fits:
             return
         labels = self.settings["labels"] and self.labels_supported
+        wcs = self.fit_wcs(frame)
         ordered = [t for t in self.targets if t is not self.active] + ([self.active] if self.active else [])
         placed = []  # label anchors so far
         for target in ordered:
@@ -1015,7 +1053,7 @@ class MultiTargetTracker:
                 if len(points) >= 2:
                     overlay.add_line(points, faded(target.color, TRACK_ALPHA), 1.8 if active else 1.2)
             for position in self._other_marks(target, frame.path):
-                point = self._on_frame(position, frame.wcs)
+                point = self._on_frame(position, wcs)
                 if point is not None:
                     overlay.add_circle(*point, 1.0, faded(target.color, OTHER_ALPHA), 1.0)
             preview = self.previews.get(target)
@@ -1023,7 +1061,7 @@ class MultiTargetTracker:
                 found = preview.result
                 overlay.add_circle(found.x, found.y, found.radius(), self.m.COLORS["auto"], 1.5, dashed=True)
             anchor = None
-            prediction = self.prediction(target, frame.path, frame.wcs)
+            prediction = self.prediction(target, frame.path, wcs)
             if prediction is not None:
                 radius = self.m.search_radius(prediction, self.settings["radius"])
                 overlay.add_circle(prediction.x, prediction.y, radius, target.color, 1.2, dashed=True)
@@ -1106,7 +1144,7 @@ class MultiTargetTracker:
     def hud_rows(self) -> list[tuple[str, str]]:
         frame = self.context.frame()
         path = frame.path if frame is not None else None
-        wcs = frame.wcs if frame is not None else None
+        wcs = self.fit_wcs(frame)
         located = sum(1 for t in self.targets if path in t.positions)
         rows = [("目标", f"{len(self.targets)} 个 · 本帧已定位 {located} 个"), ("时刻", self.time_text(path)),
                 ("", "")]
@@ -1136,6 +1174,8 @@ class MultiTargetTracker:
         rows.append(("本帧", self.frame_status(target, path, prediction)))
         if position is not None:
             rows.append(("位置", f"{position.x + 1:.2f}, {position.y + 1:.2f}"))
+            if position.lon is not None:
+                rows.append(("赤经赤纬", self.m.sky_cells(position)[0]))
         if prediction is not None:
             error = f" ± {prediction.error:.2f}" if prediction.error is not None else ""
             rows.append(("预测", f"{prediction.x + 1:.2f}, {prediction.y + 1:.2f}{error}"))
@@ -1221,7 +1261,8 @@ class MultiTargetTracker:
 
     def export_notes(self) -> list[str]:
         lines = [self.m.fit_note(t.name, t.model, t.solution) for t in self.targets]
-        return self.m.table_notes("multi_target 1.1.0", self.settings, lines)
+        lines += self.m.pointing_notes(self.single.pointing_service(), self.all_positions())
+        return self.m.table_notes("multi_target 1.2.0", self.settings, lines)
 
     def csv_text(self) -> str:
         return self.m.table_text(*self.export_rows(), "csv")
@@ -1246,10 +1287,11 @@ class MultiTargetTracker:
 class FrameTableModel(QAbstractTableModel):
     """One target's rows over the whole sequence, reading headers and predicting only for requested rows."""
 
-    COLUMNS = ("序号", "文件", "时刻", "状态", "X", "Y", "流量", "SNR", "FWHM", "残差", "拟合")
+    COLUMNS = ("序号", "文件", "时刻", "状态", "X", "Y", "流量", "SNR", "FWHM", "残差", "赤经 赤纬", "拟合")
     SEP_COLUMN = 6  # flux; its tooltip lists every SEP value
     RESIDUAL_COLUMN = 9
-    FIT_COLUMN = 10
+    SKY_COLUMN = 10  # RA/Dec of the position; its tooltip adds degrees, azimuth and elevation
+    FIT_COLUMN = 11
 
     def __init__(self, tracker: MultiTargetTracker, table: QTableView):
         super().__init__(table)
@@ -1318,7 +1360,8 @@ class FrameTableModel(QAbstractTableModel):
             x, y = f"{prediction.x + 1:.2f}", f"{prediction.y + 1:.2f}"
         residual = f"{row.residual:.2f} {target.solution.unit}" if row.residual is not None else ""
         flux, snr, fwhm, sep_tip = m.sep_cells(position)
-        self._cells[i] = (time_text, status, x, y, flux, snr, fwhm, residual), tip, color, sep_tip
+        sky, sky_tip = m.sky_cells(position)
+        self._cells[i] = (time_text, status, x, y, flux, snr, fwhm, residual, sky), tip, color, sep_tip, sky_tip
         return self._cells[i]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -1340,6 +1383,8 @@ class FrameTableModel(QAbstractTableModel):
                 return self._row_cells(i)[1]
             if self.SEP_COLUMN <= column < self.RESIDUAL_COLUMN:
                 return self._row_cells(i)[3] or None
+            if column == self.SKY_COLUMN:
+                return self._row_cells(i)[4] or None
         elif role == Qt.ItemDataRole.FontRole and path == self.current:
             return self._bold
         elif role == Qt.ItemDataRole.TextAlignmentRole and column in (0, 4, 5, 6, 7, 8, 9):
@@ -1388,7 +1433,7 @@ class TargetPanel(QDialog):
             self._file_timer.timeout.connect(tracker._files_changed)
         self.setWindowTitle(TITLE)
         self.setModal(False)
-        self.resize(720, 800)
+        self.resize(840, 800)
         root = QVBoxLayout(self)
 
         target_box = QGroupBox("目标", self)
@@ -1616,7 +1661,7 @@ class TargetPanel(QDialog):
         tracker = self.tracker
         frame = tracker.context.frame()
         path = frame.path if frame is not None else None
-        wcs = frame.wcs if frame is not None else None
+        wcs = tracker.fit_wcs(frame)
         table = self.target_table
         table.setRowCount(len(tracker.targets))
         for row, target in enumerate(tracker.targets):
@@ -1820,13 +1865,13 @@ def register(context):
     try:
         m = context.service("moving_target_model")
     except LookupError as exc:
-        raise RuntimeError("需要移动目标插件 moving_target 1.4.0 或更新") from exc
+        raise RuntimeError("需要移动目标插件 moving_target 1.5.0 或更新") from exc
     try:
         single = context.service("moving_target")
     except LookupError as exc:
-        raise RuntimeError("需要移动目标插件 moving_target 1.4.0 或更新") from exc
-    if not callable(getattr(single, "attach_multi", None)) or not callable(getattr(m, "sep_values", None)):
-        raise RuntimeError("需要移动目标插件 moving_target 1.4.0 或更新")
+        raise RuntimeError("需要移动目标插件 moving_target 1.5.0 或更新") from exc
+    if not callable(getattr(single, "attach_multi", None)) or not callable(getattr(m, "set_world", None)):
+        raise RuntimeError("需要移动目标插件 moving_target 1.5.0 或更新")
     try:
         centroid = context.service("sep_centroid")
     except LookupError as exc:

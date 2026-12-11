@@ -156,6 +156,30 @@ def register(context):
         assert program == sys.executable and arguments == ["--new-window", str(path)], (program, arguments)
         result["imageStack"] = {"methods": methods, "panel": True, "launch": arguments[0]}
 
+    def verify_altaz_radec(plugin):
+        """D and a click solve the star from the header's alt-az pointing; Shift+D opens the settings."""
+        window.activateWindow()
+        canvas.setFocus()
+        app.processEvents()
+        key(Qt.Key.Key_D, "d")
+        assert canvas.is_picking() and "altaz_radec" in dict(canvas.hud_rects())
+        click(canvas.image_to_widget(QPointF(47.5, window.frame.height - 36.5)))
+        solved = plugin.current()
+        assert solved is not None and solved.how == "SEP 质心", solved
+        rows = dict(canvas.hud("altaz_radec").rows)
+        assert rows["RA"].startswith(plugin.m.format_ra(solved.ra)), rows
+        shown = context.frame()
+        wcs = plugin.wcs(plugin.headers.cards(shown.path, shown.hdu))
+        assert wcs is not None and wcs.altaz == solved.pointing, (wcs, solved.pointing)
+        assert canvas.grab().save(str(evidence / "altaz-radec.png"))
+        key(Qt.Key.Key_D, "D", Qt.KeyboardModifier.ShiftModifier)
+        assert plugin.panel is not None and plugin.panel.isVisible()
+        assert plugin.panel.grab().save(str(evidence / "altaz-radec-panel.png"))
+        plugin.panel.close()
+        result["altazRadec"] = {"x": solved.x, "y": solved.y, "ra": solved.ra, "dec": solved.dec, "az": solved.az,
+                                "el": solved.el, "status": solved.status, "hudRows": list(rows.items()),
+                                "wcsCrval": [float(v) for v in wcs.wcs.crval], "dKey": True, "panel": True}
+
     def after_edit():
         if api.last().params["detect_sigma"] != 2:
             later(after_edit)
@@ -179,10 +203,16 @@ def register(context):
             stacker = context.service("image_stack")
         except LookupError:
             stacker = None
+        try:  # and altaz_radec (0.3.4 bundles from moving_target 1.5.0)
+            altaz = context.service("altaz_radec")
+        except LookupError:
+            altaz = None
         if manager is not None:
             top_texts = [a.text() for a in window.context_menu(QPoint(10, 10)).actions()]
             assert "HUD 管理" in top_texts and "SEP HUD" not in top_texts and "移动目标 HUD" not in top_texts, top_texts
-            assert {e.plugin_id for e in manager.entries()} == {"sep_hud", "moving_target"}  # multi_target shares one
+            assert "赤经赤纬 HUD" not in top_texts, top_texts
+            huds = {"sep_hud", "moving_target"} | ({"altaz_radec"} if altaz is not None else set())
+            assert {e.plugin_id for e in manager.entries()} == huds  # multi_target shares moving_target's
             key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
             assert manager.is_collapsed() and "sep_hud" not in dict(canvas.hud_rects())
             key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)
@@ -199,6 +229,8 @@ def register(context):
             verify_multi_target(multi)
         if stacker is not None:
             verify_image_stack(stacker)
+        if altaz is not None:
+            verify_altaz_radec(altaz)
         result["ok"] = True
         finish()
 

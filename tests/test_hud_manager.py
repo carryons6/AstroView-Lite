@@ -344,7 +344,7 @@ class HudManagerReleaseIntegrationTests(unittest.TestCase):
 
         manager = self.host.service("hud_manager")
         # multi_target takes over 移动目标 HUD instead of adding its own entry; test the single track here.
-        self.assertEqual({e.plugin_id for e in manager.entries()}, {"sep_hud", "moving_target"})
+        self.assertEqual({e.plugin_id for e in manager.entries()}, {"sep_hud", "moving_target", "altaz_radec"})
         self.assertTrue(self.host.service("moving_target").set_multi(False))
 
         # Top-level context menu folds SEP HUD and 移动目标 HUD, keeps non-HUD actions.

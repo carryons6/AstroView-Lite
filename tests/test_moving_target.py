@@ -937,8 +937,10 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNotNone(model.index(1, 7).data())
         self.assertFalse(self.tracker.panel.mode_button.isHidden())  # multi_target is installed
         csv = self.tracker.csv_text().splitlines()
-        self.assertEqual(csv[0].split(",")[15:18], ["检测方式", "流量", "流量误差"])
-        self.assertEqual(csv[1].split(",")[15], "提取")
+        self.assertEqual(csv[0].split(",")[9:14], ["RA_deg", "Dec_deg", "方位角_deg", "高度角_deg", "天球坐标来源"])
+        self.assertEqual(csv[0].split(",")[18:21], ["检测方式", "流量", "流量误差"])
+        self.assertEqual(csv[1].split(",")[18], "提取")
+        self.assertEqual(csv[1].split(",")[11:14], ["", "", ""])  # no WCS and no alt-az pointing
         txt = self.tracker.txt_text()
         self.assertTrue(txt.isascii())
         self.assertIn("# track: model auto->linear, 5 positions in the fit", txt)

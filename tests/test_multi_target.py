@@ -605,9 +605,9 @@ class MultiTargetTests(unittest.TestCase):
 
             hud = on_frame_changed = files = show_file = staticmethod(lambda *a: None)
 
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.4.0"):
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.0"):
             self.module.register(Context({"sep_centroid": object()}))
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.4.0"):  # 1.3.0: no attach_multi
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.0"):  # 1.3.0: no attach_multi
             self.module.register(Context({"moving_target_model": self.tracker.m, "moving_target": object(),
                                           "sep_centroid": object()}))
         with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.5.0"):
