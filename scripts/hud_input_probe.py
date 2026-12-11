@@ -168,6 +168,7 @@ def register(context):
         assert solved is not None and solved.how == "SEP 质心", solved
         rows = dict(canvas.hud("altaz_radec").rows)
         assert rows["RA"].startswith(plugin.m.format_ra(solved.ra)), rows
+        assert solved.pointing.calibrated and rows["望远镜"].startswith("40CM多波段望远镜"), rows
         shown = context.frame()
         wcs = plugin.wcs(plugin.headers.cards(shown.path, shown.hdu))
         assert wcs is not None and wcs.altaz == solved.pointing, (wcs, solved.pointing)

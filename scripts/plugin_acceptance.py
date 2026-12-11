@@ -50,7 +50,7 @@ OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"},
                     "image_stack": {"图像叠加…"},
                     "altaz_radec": {"解算赤经赤纬", "赤经赤纬设置…", "复制赤经赤纬", "清除赤经赤纬标记", "赤经赤纬 HUD"}}
 # The probe's star frame also carries a YaoAn-01 style alt-az pointing for altaz_radec.
-POINTING = {"AZIMUTH": 134.86404, "ELEVATIO": 34.61818, "DATE-OBS": "2026-12-08T06:46:24.661", "DATE-MOD": "MIDDLE",
+POINTING = {"TELESCOP": "YaoAn-01", "AZIMUTH": 134.86404, "ELEVATIO": 34.61818, "DATE-OBS": "2026-12-08T06:46:24.661", "DATE-MOD": "MIDDLE",
             "EXPTIME": 0.008, "TIMESYS": "UTC", "ANGRESX": 3.6, "ANGRESY": 3.6, "FILTER": "J",
             "LONGITUD": 101.18167, "LATITUDE": 25.52694, "ALTITUDE": 2015.0}
 
@@ -151,13 +151,16 @@ def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False
 def verify_altaz(frozen: dict, header) -> None:
     """The frozen solve of the star equals the checkout's: same pointing, Astropy and bundled IERS table."""
     modules = {}
-    for name in ("moving_target", "altaz_radec"):
+    for name in ("moving_target", "altaz_radec", "observatory_sites"):
         spec = importlib.util.spec_from_file_location(f"{name}_reference", ROOT / "plugin-examples" / name / f"{name}.py")
         modules[name] = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = modules[name]
         spec.loader.exec_module(modules[name])
     mt, az = modules["moving_target"], modules["altaz_radec"]
-    pointing = az.read_pointing(mt.Cards(header), az.check_settings({}), frame_time=mt.auto_time)
+    sites = modules["observatory_sites"].ObservatorySites()
+    pointing = az.read_pointing(mt.Cards(header), az.check_settings({}), sites=sites, frame_time=mt.auto_time)
+    if pointing.profile != "yaoan-40cm":
+        raise AssertionError(f"altaz_radec: the probe frame is not the 40 cm telescope's ({pointing.profile})")
     horizontal = pointing.horizontal(frozen["x"], frozen["y"])
     ra, dec, status = az.equatorial([pointing], [horizontal[0]], [horizontal[1]])
     np.testing.assert_allclose(horizontal, (frozen["az"], frozen["el"]), atol=1e-10, rtol=0)
