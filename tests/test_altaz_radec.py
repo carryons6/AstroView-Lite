@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from astropy.io import fits
 import numpy as np
@@ -427,6 +428,26 @@ class WindowTests(unittest.TestCase):
         self.plugin._notify_trackers()
         moved = {path for path, p in self.tracker.positions.items() if (p.lon, p.lat) != before[path]}
         self.assertEqual(moved, set(self.frames[:5]))
+
+    def test_sky_tracking_skips_outside_altaz_pointing_and_resumes(self):
+        outside = self.frames[3]
+        with fits.open(outside, mode="update", memmap=False) as hdul:
+            hdul[0].header["AZIMUTH"] += 0.5
+        self.tracker.set_multi(False)
+        self.open(self.frames[0])
+        for path in self.frames[:2]:
+            self.go(path)
+            self.tracker.mark(*self.truth[path][:2])
+        self.tracker.update_settings({"coords": "sky"})
+        model = self.host.service("moving_target_model")
+        with mock.patch.object(model, "read_plane", wraps=model.read_plane) as read:
+            self.assertEqual(self.tracker.track_all(), (3, 3))
+        self.assertEqual({call.args[0] for call in read.call_args_list}, set(self.frames[2:]) - {outside})
+        self.assertNotIn(outside, self.tracker.positions)
+        self.go(outside)
+        self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "视场外")
+        self.assertIsNone(self.tracker.preview)
+        self.assertEqual(mt.sky_source(self.tracker.positions[self.frames[4]]), "altaz")
 
     def _miss(self, path):
         wcs = self.tracker.wcs_of(path) if self.tracker.settings["coords"] == "sky" else None

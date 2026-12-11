@@ -1,7 +1,7 @@
 {
   "id": "multi_target",
   "name": "多目标轨迹",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "api_version": 1,
   "module": "multi_target",
   "requires": ["moving_target", "sep_centroid"],

@@ -414,8 +414,7 @@ class MultiTargetTracker:
         self.refresh()
 
     def prediction(self, target: Target, path: Path, wcs=None):
-        solution = target.solution
-        return self.m.predict(solution, path, wcs) if solution is not None else None
+        return self.headers.prediction(target.solution, path, self._hdu_of(path), frame=self.context.frame(), wcs=wcs)
 
     def r50(self, target: Target) -> float | None:
         """The target's half-light radius: the median of the positions SEP measured."""
@@ -564,8 +563,10 @@ class MultiTargetTracker:
         wcs = self.fit_wcs(frame)
         for target in self.targets:
             prediction = self.prediction(target, path, wcs)
-            if prediction is not None and math.hypot(point[0] - prediction.x, point[1] - prediction.y) <= \
-                    self.m.search_radius(prediction, self.settings["radius"]):
+            if prediction is None or prediction.outside:
+                continue
+            distance = math.hypot(point[0] - prediction.x, point[1] - prediction.y)
+            if distance <= self.m.search_radius(prediction, self.settings["radius"]):
                 gated.append(target)
         if len(gated) != 1:
             names = "、".join(t.name for t in gated)
@@ -612,7 +613,7 @@ class MultiTargetTracker:
             if same:
                 holder = target
             prediction = self.prediction(target, frame.path, wcs)
-            if prediction is not None:
+            if prediction is not None and not prediction.outside:
                 distance = math.hypot(point[0] - prediction.x, point[1] - prediction.y)
                 radius = self.m.search_radius(prediction, self.settings["radius"])
                 if distance <= radius:
@@ -700,37 +701,19 @@ class MultiTargetTracker:
     # ------------------------------------------------------------ detection
     def search(self, target: Target, data: np.ndarray, prediction):
         """Look for ``target`` near ``prediction`` on ``data``, by winpos from the prediction or by extraction."""
-        m = self.m
-        radius = m.search_radius(prediction, self.settings["radius"])
-        height, width = data.shape
-        if not (-0.5 <= prediction.x < width - 0.5 and -0.5 <= prediction.y < height - 0.5):
-            return m.Search(prediction, radius, None, "预测位置在图像之外")
-        if self.settings["winpos"]:
-            result = self.centroid.refine_at(data, prediction.x, prediction.y, r50=self.r50(target),
-                                             max_offset=radius)
-        else:
-            result = self.centroid.measure_at(data, prediction.x, prediction.y, max_offset=radius)
-        if not result.ok:
-            return m.Search(prediction, radius, result, result.reason)
-        offset = math.hypot(result.x - prediction.x, result.y - prediction.y)
-        if offset > radius:
-            return m.Search(prediction, radius, result, f"离预测 {offset:.1f} px，超出搜索半径 {radius:.1f} px")
-        return m.Search(prediction, radius, result)
+        return self.m.search_image(data, prediction, self.centroid, self.settings, lambda: self.r50(target))
 
     def _cross(self, target: Target, path: Path, others) -> None:
         known = target.crossings.get(path, ())
         target.crossings[path] = known + tuple(o for o in others if o not in known)
         self._crossed.add((target, path))
 
-    def _try(self, target: Target, path: Path, data: np.ndarray, wcs, hdu, plane) -> str:
+    def _try(self, target: Target, path: Path, data: np.ndarray, wcs, hdu, plane, prediction) -> str:
         """Look for ``target`` on one frame: "found", "crossing" (the source is another target's) or "miss".
 
         A source another target detected on that frame goes to neither of
         them; one the user gave another target stays with it.
         """
-        prediction = self.prediction(target, path, wcs)
-        if prediction is None:
-            return "miss"
         found = self.search(target, data, prediction)
         if not found.ok:
             return "miss"
@@ -767,8 +750,10 @@ class MultiTargetTracker:
         found = 0
         for target in list(self.targets):
             if self._needs(target, frame.path):
-                found += self._try(target, frame.path, frame.data, self.frame_wcs(frame), frame.hdu,
-                                   frame.plane) == "found"
+                prediction = self.prediction(target, frame.path)
+                if prediction is not None and not prediction.outside:
+                    found += self._try(target, frame.path, frame.data, self.frame_wcs(frame), frame.hdu,
+                                       frame.plane, prediction) == "found"
         return found
 
     def _previews(self) -> dict:
@@ -781,7 +766,7 @@ class MultiTargetTracker:
         for target in self.targets:
             if target.visible and self._needs(target, frame.path):
                 prediction = self.prediction(target, frame.path, wcs)
-                if prediction is not None:
+                if prediction is not None and not prediction.outside:
                     previews[target] = self.search(target, frame.data, prediction)
         return previews
 
@@ -808,9 +793,12 @@ class MultiTargetTracker:
 
         Then positions far off their target's track (see :meth:`_clean`) are
         taken out of it, and those files searched again; twice at most.
-        Returns (positions found, checks); each target on each file is one check.
+        Returns (positions found, searches). Off-image target/frame pairs are skipped before pixels are read.
         """
         self._times.clear()
+        invalid = sum(self.headers.drop_outside_detections(t.positions) for t in self.targets)
+        if invalid:
+            self.refresh()
         self._solve_all()
         ready = [t for t in self.targets if t.solution.ok]
         if not ready:
@@ -831,9 +819,9 @@ class MultiTargetTracker:
         progress.setWindowTitle(TITLE)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(400)
-        checked = removed = moved = 0
+        removed = moved = 0
         try:
-            checked, stopped = self._run_queues(queues, cache, progress, plane, checked)
+            checked, outside, stopped = self._run_queues(queues, cache, progress, hdu, plane)
             for _ in range(CLEAN_ROUNDS):
                 if stopped:
                     break
@@ -846,7 +834,9 @@ class MultiTargetTracker:
                 if not queues:
                     break
                 progress.setMaximum(progress.maximum() + sum(len(q.paths) for q in queues.values()))
-                checked, stopped = self._run_queues(queues, cache, progress, plane, checked)
+                searches, skipped, stopped = self._run_queues(queues, cache, progress, hdu, plane)
+                checked += searches
+                outside += skipped
         finally:
             progress.setValue(progress.maximum())
             progress.close()
@@ -856,17 +846,22 @@ class MultiTargetTracker:
         self._added = []
         crossed = {path for target, path in self._crossed if path in target.crossings and target in self.targets}
         note = f"，{len(crossed)} 帧轨迹交会未加入" if crossed else ""
+        if outside:
+            note += f"，跳过 {outside} 次视场外预测"
+        if invalid:
+            note += f"，移除 {invalid} 个越界自动位置"
         if removed or moved:
             note += f"；移除 {removed + moved} 个不属于轨迹的位置" + (f"（{moved} 个改归其他目标）" if moved else "")
-        self.context.toast(f"检测到 {found} 个位置（检查了 {checked} 次，读取 {cache.reads} 帧）{note}")
+        self.context.toast(f"检测到 {found} 个位置（搜索了 {checked} 次，读取 {cache.reads} 帧）{note}")
         self.last_clean = (removed, moved)
         return found, checked
 
-    def _run_queues(self, queues: dict, cache: FrameCache, progress, plane, checked: int) -> tuple[int, bool]:
+    def _run_queues(self, queues: dict, cache: FrameCache, progress, hdu, plane) -> tuple[int, int, bool]:
         """Work through the (target, file) pairs, nearest in time to the target's positions first.
 
-        Returns the checks so far and whether the user stopped.
+        Returns the searches, off-image pairs and whether the user stopped.
         """
+        checked = outside = 0
         while True:
             best = None
             for target, queue in queues.items():
@@ -875,27 +870,35 @@ class MultiTargetTracker:
                 gaps = queue.gaps(target)
                 i = int(np.argmin(gaps))
                 if not math.isfinite(gaps[i]):  # no exposure time on the files left
-                    checked += len(queue.paths)
                     queue.clear()
                     continue
                 if best is None or gaps[i] < best[0]:
                     best = (gaps[i], target, i)
             if best is None:
-                return checked, False
+                return checked, outside, False
             _, target, i = best
             path = queues[target].pop(i)
-            progress.setLabelText(f"正在检测 {target.name} · {path.name}")
-            progress.setValue(min(checked, progress.maximum()))
+            progress.setLabelText(f"正在检查 {target.name} · {path.name}")
+            progress.setValue(min(progress.value() + 1, progress.maximum() - 1))
             QApplication.processEvents()
             if progress.wasCanceled():
-                return checked, True
-            checked += 1
+                return checked, outside, True
             if path in target.positions or path in target.dismissed:
+                continue
+            prediction = self.headers.prediction(target.solution, path, hdu)
+            if prediction is None:
+                continue
+            if prediction.outside:
+                outside += 1
                 continue
             frame_data = cache.get(path)
             if frame_data is not None:
                 data, used_hdu, wcs = frame_data
-                self._try(target, path, data, wcs, used_hdu, plane)
+                if not self.m.in_image(data.shape, prediction.x, prediction.y):
+                    outside += 1
+                    continue
+                checked += 1
+                self._try(target, path, data, wcs, used_hdu, plane, prediction)
 
     def _clean(self) -> tuple[list, int, int]:
         """Take positions that do not belong to their target's track out of it.
@@ -976,10 +979,11 @@ class MultiTargetTracker:
             if (target is former or not target.solution.ok or position.path in target.positions
                     or position.path in target.dismissed):
                 continue
-            wcs = self.wcs_of(position.path) if target.solution.coords == "sky" else None
-            prediction = self.m.predict(target.solution, position.path, wcs)
-            if prediction is not None and math.hypot(position.x - prediction.x, position.y - prediction.y) <= \
-                    self.m.search_radius(prediction, self.settings["radius"]):
+            prediction = self.headers.prediction(target.solution, position.path, position.hdu)
+            if prediction is None or prediction.outside:
+                continue
+            distance = math.hypot(position.x - prediction.x, position.y - prediction.y)
+            if distance <= self.m.search_radius(prediction, self.settings["radius"]):
                 homes.append(target)
         return homes[0] if len(homes) == 1 else None
 
@@ -1062,7 +1066,7 @@ class MultiTargetTracker:
                 overlay.add_circle(found.x, found.y, found.radius(), self.m.COLORS["auto"], 1.5, dashed=True)
             anchor = None
             prediction = self.prediction(target, frame.path, wcs)
-            if prediction is not None:
+            if prediction is not None and not prediction.outside:
                 radius = self.m.search_radius(prediction, self.settings["radius"])
                 overlay.add_circle(prediction.x, prediction.y, radius, target.color, 1.2, dashed=True)
                 overlay.add_cross(prediction.x, prediction.y, 7.0, target.color, 1.5)
@@ -1109,11 +1113,13 @@ class MultiTargetTracker:
                 key = self.status_key(target, position)
                 return {"excluded": "不拟合", "outlier": "离群"}.get(key, self.m.KIND_TEXT[position.kind])
             return self.status_text(target, position)
+        if prediction is not None and prediction.outside:
+            return prediction.status
         crossing = self.crossing_names(target, path)
         if crossing:
             return "交会" if short else f"交会（与 {crossing}），未加入"
         if prediction is not None:
-            return "预测"
+            return prediction.status
         return "—"
 
     def time_text(self, path: Path | None = None) -> str:
@@ -1176,7 +1182,7 @@ class MultiTargetTracker:
             rows.append(("位置", f"{position.x + 1:.2f}, {position.y + 1:.2f}"))
             if position.lon is not None:
                 rows.append(("赤经赤纬", self.m.sky_cells(position)[0]))
-        if prediction is not None:
+        if prediction is not None and not prediction.outside:
             error = f" ± {prediction.error:.2f}" if prediction.error is not None else ""
             rows.append(("预测", f"{prediction.x + 1:.2f}, {prediction.y + 1:.2f}{error}"))
         if position is not None and solution.residuals and path in solution.residuals:
@@ -1226,10 +1232,9 @@ class MultiTargetTracker:
         solution = target.solution
         time = self.frame_time(path) if self.settings["time_mode"] != "index" else None
         position = target.positions.get(path)
-        wcs = self.wcs_of(path) if solution.ok and solution.coords == "sky" else None
-        prediction = self.m.predict(solution, path, wcs)
+        prediction = self.prediction(target, path)
         residual = solution.residuals.get(path) if solution.residuals and position is not None else None
-        crossing = self.crossing_names(target, path) if position is None else ""
+        crossing = self.crossing_names(target, path) if position is None and not (prediction and prediction.outside) else ""
         return Row(number, path, time, position, prediction, residual, crossing)
 
     def export_rows(self) -> tuple[list, list]:
@@ -1254,7 +1259,7 @@ class MultiTargetTracker:
                 elif row.crossing:
                     status, in_fit = (f"交会（与 {row.crossing}）", "crossing"), ("", "")
                 else:
-                    status = ("预测", "predicted") if row.prediction else ("", "")
+                    status = row.prediction.export_status if row.prediction else ("", "")
                     in_fit = ("", "")
                 rows.append([(target.name, target.name), model] + m.export_cells(row, status, in_fit))
         return columns, rows
@@ -1262,7 +1267,7 @@ class MultiTargetTracker:
     def export_notes(self) -> list[str]:
         lines = [self.m.fit_note(t.name, t.model, t.solution) for t in self.targets]
         lines += self.m.pointing_notes(self.single.pointing_service(), self.all_positions())
-        return self.m.table_notes("multi_target 1.2.0", self.settings, lines)
+        return self.m.table_notes("multi_target 1.2.1", self.settings, lines)
 
     def csv_text(self) -> str:
         return self.m.table_text(*self.export_rows(), "csv")
@@ -1353,10 +1358,10 @@ class FrameTableModel(QAbstractTableModel):
             color = QColor(m.COLORS["outlier"])
             status = f"交会（与 {row.crossing}）"
         elif prediction is not None:
-            color, status = QColor(m.PREDICTION_COLOR), "预测"
+            color, status = (None if prediction.outside else QColor(m.PREDICTION_COLOR)), prediction.status
         else:
             status, color = "", None
-        if position is None and prediction is not None:
+        if position is None and prediction is not None and not prediction.outside:
             x, y = f"{prediction.x + 1:.2f}", f"{prediction.y + 1:.2f}"
         residual = f"{row.residual:.2f} {target.solution.unit}" if row.residual is not None else ""
         flux, snr, fwhm, sep_tip = m.sep_cells(position)
@@ -1865,13 +1870,14 @@ def register(context):
     try:
         m = context.service("moving_target_model")
     except LookupError as exc:
-        raise RuntimeError("需要移动目标插件 moving_target 1.5.0 或更新") from exc
+        raise RuntimeError("需要移动目标插件 moving_target 1.5.1 或更新") from exc
     try:
         single = context.service("moving_target")
     except LookupError as exc:
-        raise RuntimeError("需要移动目标插件 moving_target 1.5.0 或更新") from exc
-    if not callable(getattr(single, "attach_multi", None)) or not callable(getattr(m, "set_world", None)):
-        raise RuntimeError("需要移动目标插件 moving_target 1.5.0 或更新")
+        raise RuntimeError("需要移动目标插件 moving_target 1.5.1 或更新") from exc
+    if not callable(getattr(single, "attach_multi", None)) or not all(
+            callable(getattr(m, name, None)) for name in ("set_world", "search_image")):
+        raise RuntimeError("需要移动目标插件 moving_target 1.5.1 或更新")
     try:
         centroid = context.service("sep_centroid")
     except LookupError as exc:

@@ -719,6 +719,15 @@ class Prediction:
     y: float
     error: float | None  # 1σ per axis in pixels; None while the model has no spare positions
     t: float
+    outside: bool = False  # projected centre is outside the selected image HDU
+
+    @property
+    def status(self) -> str:
+        return "视场外" if self.outside else "预测"
+
+    @property
+    def export_status(self) -> tuple[str, str]:
+        return self.status, "outside" if self.outside else "predicted"
 
 
 @dataclass(frozen=True)
@@ -844,7 +853,13 @@ def solve(positions: dict, sequence, frame_times: Callable[[Path], FrameTime], s
     return solution
 
 
-def predict(solution: Solution | None, path: Path, wcs=None) -> Prediction | None:
+def in_image(shape: tuple[int, int], x: float, y: float) -> bool:
+    """Zero-based pixel centres, including the half pixel up to each image edge."""
+    height, width = shape
+    return -0.5 <= x < width - 0.5 and -0.5 <= y < height - 0.5
+
+
+def predict(solution: Solution | None, path: Path, wcs=None, *, shape=None) -> Prediction | None:
     """Where the model puts the target on ``path`` (a frame with ``wcs`` on the sky)."""
     if solution is None or not solution.ok:
         return None
@@ -858,7 +873,7 @@ def predict(solution: Solution | None, path: Path, wcs=None) -> Prediction | Non
     if error is not None and solution.coords == "sky":
         scale = pixel_scale(wcs)
         error = error / scale if scale else None
-    return Prediction(point[0], point[1], error, t)
+    return Prediction(point[0], point[1], error, t, outside=shape is not None and not in_image(shape, *point))
 
 
 def search_radius(prediction: Prediction, limit: float) -> float:
@@ -873,6 +888,25 @@ def search_radius(prediction: Prediction, limit: float) -> float:
     if prediction.error is None:
         return limit
     return min(limit, max(GATE_SIGMAS * prediction.error, GATE_FLOOR))
+
+
+def search_image(data, prediction, centroid, settings, track_r50) -> Search:
+    """Search one image for a target and accept only an in-frame centroid."""
+    radius = search_radius(prediction, settings["radius"])
+    if prediction.outside or not in_image(data.shape, prediction.x, prediction.y):
+        return Search(prediction, radius, None, "预测位置在图像之外")
+    if settings["winpos"]:
+        result = centroid.refine_at(data, prediction.x, prediction.y, r50=track_r50(), max_offset=radius)
+    else:
+        result = centroid.measure_at(data, prediction.x, prediction.y, max_offset=radius)
+    if not result.ok:
+        return Search(prediction, radius, result, result.reason)
+    if not in_image(data.shape, result.x, result.y):
+        return Search(prediction, radius, result, "测得的质心在图像之外")
+    offset = math.hypot(result.x - prediction.x, result.y - prediction.y)
+    if offset > radius:
+        return Search(prediction, radius, result, f"离预测 {offset:.1f} px，超出搜索半径 {radius:.1f} px")
+    return Search(prediction, radius, result)
 
 
 def rate_text(solution: Solution, t: float) -> str:
@@ -1013,6 +1047,41 @@ class HeaderCache:
             LOG.debug("无法取得地平式指向服务", exc_info=True)
             return None
 
+    def shape(self, path: Path, hdu: int | None) -> tuple[int, int] | None:
+        cards = self.cards(path, hdu)
+        if cards is None or cards.image is None:
+            return None
+        width, height = cards.image.get("NAXIS1"), cards.image.get("NAXIS2")
+        return (height, width) if isinstance(width, int) and isinstance(height, int) else None
+
+    def prediction(self, solution, path: Path, hdu: int | None, *, frame=None, wcs=None) -> Prediction | None:
+        if solution is None or not solution.ok:
+            return None
+        if frame is not None and frame.path == path:
+            if not frame.is_fits or frame.data is None:
+                return None
+            shape = frame.data.shape
+            hdu = frame.hdu
+            if wcs is None:
+                wcs = frame.wcs
+        else:
+            shape = self.shape(path, hdu)
+        if wcs is None and solution.coords == "sky":
+            wcs = self.wcs(path, hdu)
+        return predict(solution, path, wcs, shape=shape)
+
+    def drop_outside_detections(self, positions: dict[Path, Position]) -> int:
+        """Discard previously auto-measured coordinates that cannot lie on their own image."""
+        invalid = []
+        for path, position in positions.items():
+            if position.kind == "auto":
+                shape = self.shape(path, position.hdu)
+                if shape is not None and not in_image(shape, position.x, position.y):
+                    invalid.append(path)
+        for path in invalid:
+            del positions[path]
+        return len(invalid)
+
     def clear(self):
         self._entries.clear()
 
@@ -1137,6 +1206,8 @@ def export_columns(unit: str) -> list[Column]:
 def export_cells(row, status: tuple[str, str], in_fit: tuple[str, str]) -> list[tuple[str, str]]:
     """(CSV text, TXT text) for each of :func:`export_columns` of a table row."""
     position, prediction, time = row.position, row.prediction, row.time
+    if prediction is not None and prediction.outside:
+        prediction = None
 
     def same(text):
         return text, text
@@ -1255,7 +1326,8 @@ def table_notes(plugin: str, settings, extra=()) -> list[str]:
         "time, mjd: mid-exposure in the header's time scale (keywords in time_source); time is in seconds when "
         "the header gives no date; missing with equal spacing (time_source index)",
         "status: click / auto (detected at the prediction) / manual (no source: the click itself) / predicted / "
-        "crossing (two targets found the same source; neither took it); in_fit: yes / no (unticked) / outlier",
+        "outside (predicted centre outside this image) / crossing (shared source). "
+        "in_fit is yes, no (unticked) or outlier",
         "method: extract (sep.extract, then winpos) / winpos (from the prediction; peak, r50, fwhm, a, b, theta "
         "and npix are not measured); flux, flux_err, snr: SEP aperture photometry; background, bkg_rms: local",
         "read: astropy.io.ascii.read(path, format='commented_header', encoding='utf-8')",
@@ -1409,6 +1481,9 @@ class MovingTargetTracker:
         self._fit_paths = self.context.files().paths
         return solve(self.positions, self._fit_paths, self.frame_time, self.settings)
 
+    def prediction(self, path: Path) -> Prediction | None:
+        return self.headers.prediction(self.solution, path, self._hdu_of(path), frame=self.context.frame())
+
     def search_radius(self, prediction: Prediction) -> float:
         return search_radius(prediction, self.settings["radius"])
 
@@ -1517,27 +1592,11 @@ class MovingTargetTracker:
 
     def search(self, data: np.ndarray, prediction: Prediction) -> Search:
         """Look for the target near ``prediction`` on ``data``, by winpos from the prediction or by extraction."""
-        radius = self.search_radius(prediction)
-        height, width = data.shape
-        if not (-0.5 <= prediction.x < width - 0.5 and -0.5 <= prediction.y < height - 0.5):
-            return Search(prediction, radius, None, "预测位置在图像之外")
-        if self.settings["winpos"]:
-            result = self.centroid.refine_at(data, prediction.x, prediction.y, r50=self.track_r50(),
-                                             max_offset=radius)
-        else:
-            result = self.centroid.measure_at(data, prediction.x, prediction.y, max_offset=radius)
-        if not result.ok:
-            return Search(prediction, radius, result, result.reason)
-        offset = math.hypot(result.x - prediction.x, result.y - prediction.y)
-        if offset > radius:
-            return Search(prediction, radius, result, f"离预测 {offset:.1f} px，超出搜索半径 {radius:.1f} px")
-        return Search(prediction, radius, result)
+        return search_image(data, prediction, self.centroid, self.settings, self.track_r50)
 
-    def _detect(self, path: Path, data: np.ndarray, wcs, hdu: int | None, plane: int) -> Position | None:
+    def _detect(self, path: Path, data: np.ndarray, wcs, hdu: int | None, plane: int,
+                prediction: Prediction) -> Position | None:
         """The target near its predicted position on ``path``; None when the prediction finds nothing."""
-        prediction = predict(self.solution, path, wcs)
-        if prediction is None:
-            return None
         found = self.search(data, prediction)
         if not found.ok:
             return None
@@ -1556,8 +1615,8 @@ class MovingTargetTracker:
         if (not self.settings["winpos"] or frame is None or not frame.is_fits
                 or frame.data is None or frame.path in self.positions or frame.path in self.dismissed):
             return None
-        prediction = predict(self.solution, frame.path, self.fit_wcs(frame))
-        return self.search(frame.data, prediction) if prediction is not None else None
+        prediction = self.prediction(frame.path)
+        return self.search(frame.data, prediction) if prediction is not None and not prediction.outside else None
 
     def _detect_here(self) -> Position | None:
         frame = self.context.frame()
@@ -1565,7 +1624,10 @@ class MovingTargetTracker:
                 or frame.path in self.positions or frame.path in self.dismissed
                 or self.solution is None or not self.solution.ok):
             return None
-        found = self._detect(frame.path, frame.data, self.frame_wcs(frame), frame.hdu, frame.plane)
+        prediction = self.prediction(frame.path)
+        if prediction is None or prediction.outside:
+            return None
+        found = self._detect(frame.path, frame.data, self.frame_wcs(frame), frame.hdu, frame.plane, prediction)
         if found is not None:
             self.positions[frame.path] = found
             self.solution = self._solve()
@@ -1650,6 +1712,9 @@ class MovingTargetTracker:
 
     def track_all(self) -> tuple[int, int]:
         """Detect the target on every file without one, nearest in time to the positions first."""
+        removed = self.headers.drop_outside_detections(self.positions)
+        if removed:
+            self.refresh()
         self.solution = self._solve()
         if not self.solution.ok:
             self.context.toast(self.solution.reason or "还不能预测")
@@ -1659,7 +1724,7 @@ class MovingTargetTracker:
             hdu, plane = frame.hdu, frame.plane
         else:
             hdu, plane = next((p.hdu for p in self.positions.values()), None), 0
-        todo = [p for p in self.context.files().paths if p not in self.positions and p not in self.dismissed]
+        todo = dict.fromkeys(p for p in self.context.files().paths if p not in self.positions and p not in self.dismissed)
         if not todo:
             self.context.toast("所有帧都已有目标位置")
             return 0, 0
@@ -1668,33 +1733,45 @@ class MovingTargetTracker:
         progress.setWindowTitle(TITLE)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(400)
-        found = checked = 0
+        found = checked = outside = 0
         total = len(todo)
+        ordered_for = None
         try:
             while todo and self.solution.ok:
-                anchors = [self.solution.time_of(p.path) for p in self.solution.usable]
+                # Skipped frames do not change the fit. Read their times only once per fit.
+                if self.solution is not ordered_for:
+                    ordered_for = self.solution
+                    anchors = [self.solution.time_of(p.path) for p in self.solution.usable]
 
-                def gap(path):
-                    t = self.solution.time_of(path)
-                    return min(abs(t - a) for a in anchors) if t is not None else math.inf
+                    def gap(path):
+                        t = self.solution.time_of(path)
+                        return min(abs(t - a) for a in anchors) if t is not None else math.inf
 
-                path = min(todo, key=gap)
-                todo.remove(path)
-                progress.setLabelText(f"正在检测 {path.name}（已找到 {found} 帧）")
-                progress.setValue(checked)
+                    order = iter(sorted(todo, key=gap))
+                path = next(order)
+                del todo[path]
+                progress.setLabelText(f"正在检查 {path.name}（已找到 {found} 帧）")
+                progress.setValue(total - len(todo) - 1)
                 QApplication.processEvents()
                 if progress.wasCanceled():
                     break
-                checked += 1
-                if gap(path) == math.inf:
+                prediction = self.headers.prediction(self.solution, path, hdu)
+                if prediction is None:
+                    continue
+                if prediction.outside:
+                    outside += 1
                     continue
                 try:
                     data, used_hdu = read_plane(path, hdu, plane)
                 except Exception as exc:
                     LOG.info("跳过 %s：%s", path, exc)
                     continue
+                if not in_image(data.shape, prediction.x, prediction.y):
+                    outside += 1
+                    continue
                 wcs = self.headers.wcs(path, used_hdu) if self.settings["coords"] == "sky" else None
-                position = self._detect(path, data, wcs, used_hdu, plane)
+                checked += 1
+                position = self._detect(path, data, wcs, used_hdu, plane, prediction)
                 if position is not None:
                     if wcs is None:
                         self._set_world(position, self.headers.wcs(path, used_hdu))
@@ -1706,7 +1783,10 @@ class MovingTargetTracker:
             progress.close()
             progress.deleteLater()
         self.refresh()
-        self.context.toast(f"检测到 {found} 帧（检查了 {checked} 帧）")
+        note = f"，视场外跳过 {outside} 帧" if outside else ""
+        if removed:
+            note += f"，移除 {removed} 个越界自动位置"
+        self.context.toast(f"检测到 {found} 帧（搜索了 {checked} 帧{note}）")
         return found, checked
 
     # ------------------------------------------------------------- display
@@ -1779,8 +1859,8 @@ class MovingTargetTracker:
         if self.preview is not None and self.preview.ok:
             found = self.preview.result
             overlay.add_circle(found.x, found.y, found.radius(), COLORS["auto"], 1.5, dashed=True)
-        prediction = predict(solution, frame.path, wcs)
-        if prediction is not None:
+        prediction = self.prediction(frame.path)
+        if prediction is not None and not prediction.outside:
             overlay.add_circle(prediction.x, prediction.y, self.search_radius(prediction), PREDICTION_COLOR, 1.2,
                                dashed=True)
             overlay.add_cross(prediction.x, prediction.y, 7.0, PREDICTION_COLOR, 1.5)
@@ -1813,11 +1893,11 @@ class MovingTargetTracker:
             rows.append(("本帧", "没有图像"))
             return rows
         position = self.positions.get(frame.path)
-        prediction = predict(solution, frame.path, self.fit_wcs(frame))
+        prediction = self.prediction(frame.path)
         if position is not None:
             status = self.status_text(position)
         elif prediction is not None:
-            status = "预测"
+            status = prediction.status
         else:
             status = "—"
         rows.append(("本帧", status))
@@ -1825,7 +1905,7 @@ class MovingTargetTracker:
             rows.append(("位置", f"{position.x + 1:.2f}, {position.y + 1:.2f}"))
             if position.lon is not None:
                 rows.append(("赤经赤纬", sky_cells(position)[0]))
-        if prediction is not None:
+        if prediction is not None and not prediction.outside:
             error = f" ± {prediction.error:.2f}" if prediction.error is not None else ""
             rows.append(("预测", f"{prediction.x + 1:.2f}, {prediction.y + 1:.2f}{error}"))
         if position is not None and solution.residuals and frame.path in solution.residuals:
@@ -1893,8 +1973,7 @@ class MovingTargetTracker:
         solution = self.solution
         time = self.frame_time(path) if self.settings["time_mode"] != "index" else None
         position = self.positions.get(path)
-        wcs = self.wcs_of(path) if solution.ok and solution.coords == "sky" else None
-        prediction = predict(solution, path, wcs)
+        prediction = self.prediction(path)
         residual = solution.residuals.get(path) if solution.residuals and position is not None else None
         return Row(number, path, time, position, prediction, residual)
 
@@ -1913,13 +1992,13 @@ class MovingTargetTracker:
                 status = (self.status_text(position), STATUS_CODE[position.kind])
                 in_fit = (self._in_fit_text(position), {"excluded": "no", "outlier": "outlier"}.get(key, "yes"))
             else:
-                status = ("预测", "predicted") if row.prediction else ("", "")
+                status = row.prediction.export_status if row.prediction else ("", "")
                 in_fit = ("", "")
             rows.append(export_cells(row, status, in_fit))
         return columns, rows
 
     def export_notes(self) -> list[str]:
-        return table_notes("moving_target 1.5.0", self.settings,
+        return table_notes("moving_target 1.5.1", self.settings,
                            [fit_note("track", self.settings["model"], self.solution)]
                            + pointing_notes(self.pointing_service(), self.positions.values()))
 
@@ -2007,6 +2086,8 @@ class TrackTableModel(QAbstractTableModel):
             color = QColor(COLORS[key]) if key in ("excluded", "outlier") else None
             status = self.tracker.status_text(position).replace("（不参与拟合）", "").replace("（离群，未参与拟合）", "·离群")
             x, y = f"{position.x + 1:.2f}", f"{position.y + 1:.2f}"
+        elif prediction is not None and prediction.outside:
+            status, x, y, color = prediction.status, "", "", None
         elif prediction is not None:
             color = QColor(PREDICTION_COLOR)
             status, x, y = "预测", f"{prediction.x + 1:.2f}", f"{prediction.y + 1:.2f}"

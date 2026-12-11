@@ -13,7 +13,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 import numpy as np
 
-from helpers import application, wait_for, wait_until
+from helpers import application, wait_for, wait_until, write_field_exit_sequence
 from astroview_lite.loader import list_images
 from astroview_lite.plugins import PluginHost
 from astroview_lite.window import MainWindow
@@ -156,6 +156,51 @@ class TimeTests(unittest.TestCase):
 
 class ModelTests(unittest.TestCase):
     """Fitting and prediction without a window."""
+
+    def test_pixel_footprint_and_outside_centroids_for_both_search_methods(self):
+        data = np.zeros((4, 7))
+        centroid = mock.Mock()
+        for winpos in (True, False):
+            options = settings(winpos=winpos)
+            for x, y in ((-0.50001, 1), (6.5, 1), (3, -0.50001), (3, 3.5), (math.nan, 0), (1, math.inf)):
+                self.assertFalse(mt.search_image(data, mt.Prediction(x, y, None, 0), centroid, options, lambda: 2).ok)
+            centroid.refine_at.assert_not_called()
+            centroid.measure_at.assert_not_called()
+            method = centroid.refine_at if winpos else centroid.measure_at
+            for x, y in ((-0.5, -0.5), (0, 0), (6, 3), (6.4999, 3.4999)):
+                method.return_value = mock.Mock(ok=True, x=x, y=y)
+                prediction = mt.Prediction(x, y, None, 0)
+                self.assertTrue(mt.search_image(data, prediction, centroid, options, lambda: 2).ok)
+            method.return_value = mock.Mock(ok=True, x=6.6, y=3)
+            rejected = mt.search_image(data, mt.Prediction(6, 3, None, 0), centroid, options, lambda: 2)
+            self.assertFalse(rejected.ok)
+            self.assertIn("质心在图像之外", rejected.reason)
+            centroid.reset_mock()
+
+    def test_sky_prediction_uses_the_selected_image_extension_on_each_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"dither_{i}.fits" for i in range(4)]
+            anchors = {}
+            for i, (path, shift) in enumerate(zip(paths, (0, 0, 35, 0))):
+                w = WCS(naxis=2)
+                w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+                w.wcs.crval, w.wcs.crpix, w.wcs.cdelt = [150, 2], [11 + shift, 7], [-1/3600, 1/3600]
+                # Extension has a different size from the primary; the third frame points away.
+                primary = fits.PrimaryHDU(np.zeros((80, 90), np.int16))
+                image = fits.CompImageHDU(np.zeros((12, 20), np.int16), header=w.to_header())
+                fits.HDUList([primary, image]).writeto(path)
+                if i < 2:
+                    lon, lat = mt.pixel_to_sky(w, 6 + i, 5)
+                    anchors[path] = position(path, 6 + i, 5, hdu=1, lon=lon, lat=lat)
+            solution = mt.solve(anchors, paths, lambda _: mt.FrameTime(None),
+                                settings(model="linear", coords="sky", time_mode="index"))
+            headers = mt.HeaderCache()
+            self.assertEqual(headers.shape(paths[2], 0), (80, 90))
+            self.assertEqual(headers.shape(paths[2], 1), (12, 20))
+            self.assertTrue(headers.prediction(solution, paths[2], 1).outside)
+            inside = headers.prediction(solution, paths[3], 1)
+            self.assertFalse(inside.outside)
+            self.assertAlmostEqual(inside.x, 9.0, places=4)
 
     def test_polynomials_and_their_minimum_positions(self):
         times = np.array([0.0, 100.0, 250.0, 400.0, 700.0])
@@ -650,6 +695,37 @@ class TrackerTests(unittest.TestCase):
         self.assertGreater(math.hypot(self.tracker.positions[frames[4]].x - x,
                                       self.tracker.positions[frames[4]].y - y), 3)
         self.assertGreater(self.tracker.solution.residuals[frames[4]], 0.1)
+
+    def test_batch_skips_outside_before_read_and_recovers_on_a_wider_frame(self):
+        paths = write_field_exit_sequence(self.dir / "seq")
+        self.tracker.update_settings({"time_mode": "index"})
+        self.open(paths[0].parent)
+        for i in (0, 1):
+            self.go(paths[i])
+            self.tracker.mark(20 + 8*i, 16)
+        self.tracker.open_panel()
+        model = mt_loaded()
+        # A previous automatic measurement outside its own image must not pull the fit.
+        self.tracker.positions[paths[7]] = model.Position(paths[7], 90, 16, "auto", hdu=0)
+        with mock.patch.object(model, "read_plane", wraps=model.read_plane) as read, mock.patch.object(
+                self.tracker, "search", wraps=self.tracker.search) as search:
+            self.tracker.panel.track_button.click()
+            self.assertEqual({c.args[0] for c in read.call_args_list}, {paths[2], paths[5]})
+            self.assertEqual((read.call_count, search.call_count), (2, 2))
+            self.assertEqual(set(self.tracker.positions), {paths[i] for i in (0, 1, 2, 5)})
+            self.assertEqual(self.tracker.track_all(), (0, 0))
+            self.assertEqual((read.call_count, search.call_count), (2, 2))
+            self.tracker.update_settings({"auto": True})
+            self.go(paths[3])
+            self.assertEqual(search.call_count, 2)
+        self.assertIsNone(self.tracker.preview)
+        self.assertFalse(self.shapes(OverlayCross))
+        self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "视场外")
+        self.assertNotIn(paths[3], self.tracker.dismissed)
+        self.assertIn("视场外", self.tracker.csv_text())
+        self.assertIn("outside", self.tracker.txt_text())
+        cells = self.tracker.panel.table_model._row_cells(3)[0]
+        self.assertEqual(cells[1:4], ("视场外", "", ""))
 
     def test_winpos_finds_a_faint_target_and_can_be_switched_off(self):
         truth = write_sequence(self.dir / "seq", count=5, fluxes={3: 120.0})

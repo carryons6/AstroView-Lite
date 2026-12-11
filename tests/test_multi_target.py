@@ -11,7 +11,7 @@ from unittest import mock
 from astropy.io import fits
 import numpy as np
 
-from helpers import application, wait_for
+from helpers import application, wait_for, write_field_exit_sequence
 from astroview_lite.plugins import PluginHost
 from astroview_lite.window import MainWindow
 
@@ -270,6 +270,57 @@ class MultiTargetTests(unittest.TestCase):
             prediction = self.tracker.prediction(target, crossing)
             self.assertLess(math.hypot(prediction.x - truth[name][crossing][0],
                                        prediction.y - truth[name][crossing][1]), 0.15)
+
+    def test_outside_is_per_target_and_all_outside_never_reads_pixels(self):
+        paths = write_field_exit_sequence(self.dir / "seq")
+        self.single.update_settings({"time_mode": "index"})
+        self.open(paths[0].parent)
+        for i in (0, 1):
+            self.go(paths[i])
+            self.tracker.mark(20 + 8*i, 16)
+            self.tracker.mark(12 + i, 32, new=(i == 0))
+        a, b = self.tracker.targets
+        self.tracker.set_active(a)
+        self.tracker.open_panel()
+        with mock.patch.object(self.tracker, "_read", wraps=self.tracker._read) as read, mock.patch.object(
+                self.tracker, "_try", wraps=self.tracker._try) as detect:
+            self.tracker.panel.track_button.click()
+            self.assertEqual({c.args[1] for c in detect.call_args_list if c.args[0] is a}, {paths[2], paths[5]})
+            self.assertEqual({c.args[1] for c in detect.call_args_list if c.args[0] is b}, set(paths[2:7]))
+            self.assertEqual({c.args[0] for c in read.call_args_list}, set(paths[2:7]))
+            self.assertEqual((read.call_count, detect.call_count), (5, 7))
+            self.assertEqual(self.tracker.track_all(), (0, 0))
+            self.assertEqual((read.call_count, detect.call_count), (5, 7))
+        self.assertEqual(set(a.positions), {paths[i] for i in (0, 1, 2, 5)})
+        self.assertEqual(set(b.positions), set(paths[:7]))
+        self.go(paths[3])
+        self.assertNotIn(a, self.tracker.previews)
+        self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "视场外")
+        self.assertFalse(a.crossings)
+        self.assertIn("视场外", self.tracker.csv_text())
+        self.assertIn("outside", self.tracker.txt_text())
+        self.assertEqual(self.tracker.panel.table_model._row_cells(3)[0][1:4], ("视场外", "", ""))
+
+    def test_edge_star_cannot_be_assigned_to_target_predicted_outside(self):
+        paths = write_field_exit_sequence(self.dir / "seq")
+        self.single.update_settings({"time_mode": "index", "link_sep_picks": True})
+        self.open(paths[0].parent)
+        for i in (0, 1):
+            self.go(paths[i])
+            self.tracker.mark(20 + 8*i, 16)
+        target, = self.tracker.targets
+        self.go(paths[3])
+        frame = self.tracker.context.frame()
+        star = self.tracker.centroid.measure_current(40, 16)
+        self.assertTrue(star.ok)
+        prediction = self.tracker.prediction(target, paths[3], frame.wcs)
+        self.assertTrue(prediction.outside)
+        self.assertLess(math.hypot(star.x - prediction.x, star.y - prediction.y), self.tracker.settings["radius"])
+        self.tracker._on_sep_pick(frame, star)
+        self.assertNotIn(paths[3], target.positions)
+        other = self.tracker.new_target()
+        edge = self.tracker.m.Position(paths[3], star.x, star.y, "auto", hdu=0)
+        self.assertIsNone(self.tracker._home(edge, other))
 
     def test_auto_refinement_detects_every_target_on_the_frame_shown(self):
         truth = write_sequence(self.dir / "seq", names="AB")
@@ -605,11 +656,14 @@ class MultiTargetTests(unittest.TestCase):
 
             hud = on_frame_changed = files = show_file = staticmethod(lambda *a: None)
 
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.0"):
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.1"):
             self.module.register(Context({"sep_centroid": object()}))
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.0"):  # 1.3.0: no attach_multi
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.1"):  # 1.3.0: no attach_multi
             self.module.register(Context({"moving_target_model": self.tracker.m, "moving_target": object(),
                                           "sep_centroid": object()}))
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.1"):  # 1.5.0: no shared bounded search
+            self.module.register(Context({"moving_target_model": SimpleNamespace(set_world=lambda p, w: p),
+                                          "moving_target": self.single, "sep_centroid": object()}))
         with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.5.0"):
             self.module.register(Context({"moving_target_model": self.tracker.m, "moving_target": self.single,
                                           "sep_centroid": object()}))

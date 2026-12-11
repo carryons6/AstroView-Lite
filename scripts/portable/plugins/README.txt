@@ -10,7 +10,7 @@ HUD 打开参数面板；移除 sep_hud 后质心测量照常工作并沿用已�
 moving_target（需要 sep_centroid 1.5.0 及 AstroView Lite 0.3.0 或更新）。按 Q 会先展开右侧
 SEP HUD。按 Shift+M 打开移动目标面板，勾选“SEP 测量加入轨迹”后，Q 单击成功会记录本帧的轨迹点。
 按 M 后单击目标也会同步 SEP HUD 的测量结果。
-同时跟踪多个移动目标须安装 multi_target（需要 moving_target 1.5.0 及 sep_centroid 1.5.0；
+同时跟踪多个移动目标须安装 multi_target（需要 moving_target 1.5.1 及 sep_centroid 1.5.0；
 图上的目标名称需要 AstroView Lite 0.3.2 或更新）。安装后 M、Shift+M 和移动目标 HUD 默认作用于多个目标，
 在右键菜单取消“多目标模式”或在面板中点“切换到单目标”即回到单目标，当前目标随之带过去。
 叠加序列中的多帧须安装 image_stack（需要 AstroView Lite 0.3.3 或更新）：按 A 打开面板，选择帧数和范围后叠加，
