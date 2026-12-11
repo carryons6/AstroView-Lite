@@ -1,7 +1,7 @@
 {
   "id": "altaz_radec",
   "name": "地平式赤经赤纬",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "api_version": 1,
   "module": "altaz_radec",
   "requires": ["moving_target", "sep_centroid", "observatory_sites"],
@@ -9,5 +9,5 @@
     "label": "赤经赤纬 HUD",
     "action": "hud"
   },
-  "description": "按 D 单击目标，由帧头的方位角、高度角（地平式指向）、像素比例、站址和曝光时刻解算目标的赤经赤纬（ICRS）。Q 测量也同步解算。为没有 WCS 的帧提供等效 WCS，移动目标和多目标轨迹据此记录各位置的赤经赤纬，并可在天球坐标下拟合。"
+  "description": "按 D 单击目标，由帧头的方位角、高度角（地平式指向）、像素比例、站址和曝光时刻解算目标的赤经赤纬（ICRS）。图像方向、旋转和像素比例按望远镜保存：姚安测站 40CM多波段望远镜（TELESCOP=YaoAn-01）用恒星标定值，其他望远镜用通用设置。Q 测量也同步解算。为没有 WCS 的帧提供等效 WCS，移动目标和多目标轨迹据此记录各位置的赤经赤纬，并可在天球坐标下拟合。"
 }

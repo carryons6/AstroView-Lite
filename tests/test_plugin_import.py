@@ -152,6 +152,10 @@ class PluginImportTests(unittest.TestCase):
                 self.assertIs(catalog.get(name), site)
         with self.assertRaises(KeyError):
             catalog.get("unknown-site")
+        telescope = catalog.get_telescope("YaoAn-01")
+        self.assertEqual((telescope.id, telescope.name, telescope.aperture_mm), ("yaoan-40cm", "40CM多波段望远镜", 400.0))
+        self.assertIs(catalog.site_of(telescope), site)
+        self.assertEqual(catalog.list_telescopes(), (telescope,))
 
     def test_import_unpacked_bundle_with_dependencies(self):
         source = self.root / "download"
