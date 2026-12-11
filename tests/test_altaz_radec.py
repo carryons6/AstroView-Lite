@@ -85,29 +85,50 @@ class PointingTests(unittest.TestCase):
     def test_defaults_follow_the_yaoan_cameras(self):
         p = pointing()
         self.assertEqual((p.cx, p.cy, p.width, p.height), (319.5, 255.5, 640, 512))
-        self.assertEqual((p.az, p.el, p.sx, p.sy, p.scale_source), (134.86404, 34.61818, 1.94, 1.94, "ANGRESX/ANGRESY"))
+        # The star calibration: 1.925″/px (the header says 1.94), axes turned by +0.342°.
+        self.assertEqual((p.az, p.el, p.sx, p.sy, p.scale_source), (134.86404, 34.61818, 1.925, 1.925, "设定"))
+        self.assertEqual((p.x_sign, p.y_sign, p.rotation), (1, -1, 0.342))
+        header = pointing({"scale_auto": True})
+        self.assertEqual((header.sx, header.sy, header.scale_source), (1.94, 1.94, "ANGRESX/ANGRESY"))
         self.assertAlmostEqual(p.t, BASE_SECONDS, places=3)  # DATE-MOD = MIDDLE: DATE-OBS is mid-exposure
         self.assertIn("DATE-MOD=MIDDLE", p.time_source)
         self.assertEqual((p.scale, p.site.lon, p.site.lat, p.site.height), ("utc", 101.18167, 25.52694, 2015.0))
         self.assertAlmostEqual(p.atmosphere.pressure, 793.5, delta=1.0)  # standard atmosphere at 2015 m
         self.assertEqual((p.atmosphere.wavelength, p.atmosphere.wavelength_source), (1.25, "FILTER=J"))
         np.testing.assert_allclose(p.horizontal(p.cx, p.cy), (p.az, p.el), rtol=0, atol=1e-12)
-        # x to the right: azimuth decreases; y up the screen (FITS rows go up): elevation increases.
-        right, up = p.horizontal(p.cx + 100, p.cy), p.horizontal(p.cx, p.cy + 100)
+        # x to the right: azimuth increases; y up the screen (FITS rows go up): elevation decreases.
+        plain = pointing({"rotation": 0.0})
+        right, up = plain.horizontal(p.cx + 100, p.cy), plain.horizontal(p.cx, p.cy + 100)
         cos_el = math.cos(math.radians(p.el))
-        self.assertAlmostEqual((right[0] - p.az) * cos_el * 3600, -194.0, delta=0.01)
+        self.assertAlmostEqual((right[0] - p.az) * cos_el * 3600, 192.5, delta=0.01)
         self.assertAlmostEqual((right[1] - p.el) * 3600, 0.0, delta=0.1)
-        self.assertAlmostEqual((up[1] - p.el) * 3600, 194.0, delta=1e-3)  # tan projection: 6e-5″ short
+        self.assertAlmostEqual((up[1] - p.el) * 3600, -192.5, delta=1e-3)  # tan projection: 6e-5″ short
         self.assertAlmostEqual(up[0], p.az, places=9)
 
+    def test_matches_the_star_calibration(self):
+        """The mapping of Desktop/nir/JH radec_rates_1208.py: x' - xc = c dx - s dy, y' - yc = s dx + c dy, then
+        x' along AZ cos EL and y' along -EL at 1.925″/px."""
+        p = pointing()
+        c, s = math.cos(math.radians(0.342)), math.sin(math.radians(0.342))
+        for dx, dy in ((212.6, 87.7), (-300.0, 200.0), (5.0, -240.0)):
+            xi, eta = p.offset(p.cx + dx, p.cy + dy)
+            self.assertAlmostEqual(xi, 1.925 * (c * dx - s * dy), places=9)
+            self.assertAlmostEqual(eta, -1.925 * (s * dx + c * dy), places=9)
+        # Their first OBJ21 frame (a field star; tle_1208.py, no rotation): DS9 (533.09, 344.19) at the header
+        # pointing (134.86404, 34.61818) is AZ 135.00210, EL 34.57129 (apparent).
+        plain = pointing({"rotation": 0.0})
+        az_app, el_app = plain.horizontal(533.09 - 1, 344.19 - 1)
+        self.assertAlmostEqual(az_app, 135.00210, delta=0.3 / 3600)
+        self.assertAlmostEqual(el_app, 34.57129, delta=0.3 / 3600)
+
     def test_flips_rotation_boresight_and_scale(self):
-        flipped = pointing({"x_az": "increase", "y_el": "decrease"})
-        self.assertGreater(flipped.horizontal(flipped.cx + 10, flipped.cy)[0], flipped.az)
-        self.assertLess(flipped.horizontal(flipped.cx, flipped.cy + 10)[1], flipped.el)
+        flipped = pointing({"x_az": "decrease", "y_el": "increase", "rotation": 0.0})
+        self.assertLess(flipped.horizontal(flipped.cx + 10, flipped.cy)[0], flipped.az)
+        self.assertGreater(flipped.horizontal(flipped.cx, flipped.cy + 10)[1], flipped.el)
         turned = pointing({"rotation": 90.0})
         xi, eta = turned.offset(turned.cx + 100, turned.cy)
         self.assertAlmostEqual(xi, 0.0, places=9)
-        self.assertAlmostEqual(eta, -194.0, places=9)  # +x (azimuth decreasing) turned anticlockwise: down
+        self.assertAlmostEqual(eta, -192.5, places=9)  # +x turned anticlockwise is +y: elevation decreasing
         moved = pointing({"center_auto": False, "center_x": 100.0, "center_y": 50.0, "scale_auto": False,
                           "scale": 2.5})
         self.assertEqual((moved.cx, moved.cy, moved.sx, moved.sy, moved.scale_source), (99.0, 49.0, 2.5, 2.5, "设定"))
@@ -128,10 +149,11 @@ class PointingTests(unittest.TestCase):
         self.assertEqual((catalogue.site.lon, catalogue.site.lat), (101.18167, 25.52694))
         self.assertIn("TELESCOP=YaoAn-01", catalogue.site.source)
         self.assertIn("站址", pointing(LONGITUD=None, LATITUDE=None, TELESCOP="elsewhere"))
-        optics = pointing(ANGRESX=None, ANGRESY=None, FOCALLEN=1594.0, XPIXSZ=15.0)
+        optics = pointing({"scale_auto": True}, ANGRESX=None, ANGRESY=None, FOCALLEN=1594.0, XPIXSZ=15.0)
         self.assertAlmostEqual(optics.sx, 1.941, places=3)
         self.assertEqual(optics.scale_source, "XPIXSZ/FOCALLEN")
-        self.assertIn("像素比例", pointing(ANGRESX=None, ANGRESY=None))
+        self.assertIn("像素比例", pointing({"scale_auto": True}, ANGRESX=None, ANGRESY=None))
+        self.assertEqual(pointing(ANGRESX=None, ANGRESY=None).sx, 1.925)  # the calibrated scale needs no keyword
         self.assertIn("AZIMUTH", pointing(AZIMUTH=None))
         self.assertIn("ELEVATIO", pointing(ELEVATIO=None))
         self.assertIn("超出", pointing(ELEVATIO=95.0))
@@ -149,12 +171,12 @@ class PointingTests(unittest.TestCase):
     def test_settings_are_checked(self):
         checked = az.check_settings({"x_az": "sideways", "rotation": 400.0, "scale": -1, "az_key": " telaz ",
                                      "refraction": "yes", "humidity": 70, "pressure": float("nan"), "other": 1})
-        self.assertEqual((checked["x_az"], checked["rotation"], checked["scale"]), ("decrease", 0.0, 1.94))
+        self.assertEqual((checked["x_az"], checked["rotation"], checked["scale"]), ("increase", 0.342, 1.925))
         self.assertEqual((checked["az_key"], checked["refraction"], checked["humidity"]), ("TELAZ", True, 70.0))
         self.assertEqual(checked["pressure"], 0.0)
         self.assertNotIn("other", checked)
         self.assertEqual(az.check_settings("broken"), az.DEFAULTS)
-        self.assertEqual(az.orientation_text(az.DEFAULTS), "x→方位减 · y→高度增 · 旋转 0°")
+        self.assertEqual(az.orientation_text(az.DEFAULTS), "x→方位增 · y→高度减 · 旋转 0.342°")
 
     def test_sexagesimal(self):
         self.assertEqual((az.format_ra(316.86064), az.format_dec(-16.311833)), ("21:07:26.55", "-16:18:42.6"))
@@ -194,7 +216,7 @@ class ConversionTests(unittest.TestCase):
             wra, wdec = wcs.pixel_to_world_values(xs, ys)
             worst = max(az.separation(*pair) for pair in zip(ra, dec, wra, wdec))
             self.assertLess(worst, 0.1, el)
-            self.assertAlmostEqual(mt.pixel_scale(wcs), 1.94, delta=0.01)
+            self.assertAlmostEqual(mt.pixel_scale(wcs), 1.925, delta=0.01)  # 10°: refraction stretches 0.3 %
         # Many frames in one call give the same WCS as one at a time.
         later = pointing(**{"DATE-OBS": "2026-12-08T06:46:34.661", "AZIMUTH": 135.0})
         both = az.pointing_wcs([pointing(), later])
@@ -240,9 +262,10 @@ def write_altaz_sequence(folder: Path, count=6, *, shape=(120, 160), step=2.0, w
                                 frame_time=mt.auto_time)
         target_az, target_el = altaz_of(seed, ra, dec)
         jx, jy = jitter[i % len(jitter)]
-        # Put the boresight where the target appears (jx, jy) pixels from the image centre (+x: azimuth down).
-        header["AZIMUTH"] = round(target_az + jx * 1.94 / 3600 / math.cos(math.radians(target_el)), 6)
-        header["ELEVATIO"] = round(target_el - jy * 1.94 / 3600, 6)
+        # Put the boresight where the target appears about (jx, jy) pixels from the image centre
+        # (+x: azimuth up, +y: elevation down).
+        header["AZIMUTH"] = round(target_az - jx * 1.925 / 3600 / math.cos(math.radians(target_el)), 6)
+        header["ELEVATIO"] = round(target_el + jy * 1.925 / 3600, 6)
         p = az.read_pointing(mt.Cards({**dict(header), "NAXIS1": width, "NAXIS2": height}), settings,
                              frame_time=mt.auto_time)
         wcs = az.pointing_wcs([p])[0]
@@ -318,7 +341,8 @@ class WindowTests(unittest.TestCase):
         self.assertLess(az.separation(solved.ra, solved.dec, ra, dec), 0.3)
         rows = dict(self.canvas.hud("altaz_radec").rows)
         self.assertEqual(rows["RA"].split()[0], az.format_ra(solved.ra))
-        self.assertIn("ANGRESX/ANGRESY", rows["比例"])
+        self.assertEqual(rows["比例"], "1.925″/px · 设定")
+        self.assertEqual(rows["方向"], "x→方位增 · y→高度减 · 旋转 0.342°")
         self.assertEqual(rows["时刻"], "2026-12-08 06:46:26.661 UTC")  # frame 2, 2 s after the first
         self.assertTrue(rows["折射"].startswith("扣除 "))
         shapes = self.canvas.overlay("altaz_radec")
@@ -328,7 +352,7 @@ class WindowTests(unittest.TestCase):
         self.plugin.copy_result()
         self.assertTrue(QGuiApplication.clipboard().text().startswith(az.format_ra(solved.ra)))
         # Changing the orientation solves the same pixel again.
-        self.plugin.update_settings({"x_az": "increase"})
+        self.plugin.update_settings({"x_az": "decrease"})
         flipped = self.plugin.current()
         self.assertEqual((flipped.x, flipped.y), (solved.x, solved.y))
         self.assertGreater(az.separation(flipped.ra, flipped.dec, solved.ra, solved.dec), 10)
@@ -420,7 +444,7 @@ class WindowTests(unittest.TestCase):
         self.assertAlmostEqual(float(csv[1][azimuth]), self.tracker.positions[self.frames[0]].az, places=5)
         txt = self.tracker.txt_text()
         self.assertTrue(txt.isascii())
-        self.assertIn("# sky_source altaz: altaz_radec 1.0.0", txt)
+        self.assertIn(f"# sky_source altaz: altaz_radec {az.VERSION}", txt)
         # The alt-az settings change: the positions placed from the pointing follow, the WCS frame does not.
         before = {path: (p.lon, p.lat) for path, p in self.tracker.positions.items()}
         self.plugin.update_settings({"refraction": False})

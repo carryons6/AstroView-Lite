@@ -3,11 +3,14 @@
 Frames from an alt-azimuth telescope record where it pointed (AZIMUTH and
 ELEVATIO for the YaoAn-01 cameras) but carry no celestial WCS. The pointing is
 taken as the direction of the boresight pixel, the image centre unless set
-otherwise. A target's pixel offset from there, times the pixel scale
-(ANGRESX/ANGRESY), is an offset in azimuth and elevation on the tangent plane
-of the pointing. By default x increasing means azimuth decreasing, and y
-increasing (up on screen: FITS rows go up) means elevation increasing; either
-axis can be flipped and the camera turned by an angle. Astropy then turns the
+otherwise. A target's pixel offset from there, turned by the camera's
+rotation and times the pixel scale, is an offset in azimuth and elevation on the
+tangent plane of the pointing. The defaults are the YaoAn-01 calibration from
+field stars (2026-12-06 and -08): x increasing means azimuth increasing, y
+increasing (up on screen: FITS rows go up) means elevation decreasing, the
+detector axes are turned by +0.342° and a pixel is 1.925″ (the header's ANGRESX
+says 1.94″). Either axis can be flipped, and the rotation, the scale (or the
+header's ANGRESX/ANGRESY) and the boresight set otherwise. Astropy then turns the
 target's azimuth and elevation, seen from the site at mid-exposure, into ICRS
 right ascension and declination: the frame of star catalogues and of a
 plate-solved WCS. The header's elevation is taken as observed, refraction
@@ -49,8 +52,8 @@ from PySide6.QtWidgets import (
 
 LOG = logging.getLogger("astroview_lite.altaz_radec")
 TITLE = "地平式赤经赤纬"
-VERSION = "1.0.0"
-SETTINGS_KEY = "altaz/v1"
+VERSION = "1.0.1"
+SETTINGS_KEY = "altaz/v2"  # v1 (1.0.0) held a wrong default orientation: not carried over
 PANEL_POS_KEY = "panel_pos"
 
 DAY = 86400.0
@@ -61,11 +64,12 @@ NOTIFY_MS = 250  # trackers recompute their sky positions this long after the la
 
 DEFAULTS = {
     "az_key": "AZIMUTH", "el_key": "ELEVATIO",
-    "x_az": "decrease",  # x increasing (to the right): azimuth decreases
-    "y_el": "increase",  # y increasing (up on screen): elevation increases
-    "rotation": 0.0,  # degrees the camera is turned from the azimuth and elevation directions, anticlockwise
+    # The YaoAn-01 camera, calibrated on field stars (Desktop\nir\JH: tle_check.py, radec_rates_1208.py).
+    "x_az": "increase",  # x increasing (to the right): azimuth increases
+    "y_el": "decrease",  # y increasing (up on screen, FITS rows): elevation decreases
+    "rotation": 0.342,  # degrees: pixel offsets are turned by this (anticlockwise on screen) before the above
     "center_auto": True, "center_x": 0.0, "center_y": 0.0,  # boresight in FITS pixels when not the image centre
-    "scale_auto": True, "scale": 1.94,  # arcsec per pixel when not from the header
+    "scale_auto": False, "scale": 1.925,  # arcsec per pixel (star crossings); scale_auto: ANGRESX/ANGRESY
     "refraction": True,  # the header's elevation is observed: remove refraction
     "pressure": 0.0,  # hPa; 0: standard atmosphere at the site's altitude
     "temperature": 10.0, "humidity": 50.0,  # °C, percent
@@ -315,11 +319,16 @@ class Pointing:
     notes: tuple[str, ...] = ()
 
     def offset(self, x: float, y: float) -> tuple[float, float]:
-        """Arcseconds from the boresight along increasing azimuth (great circle) and increasing elevation."""
-        u = self.x_sign * (x - self.cx) * self.sx
-        v = self.y_sign * (y - self.cy) * self.sy
+        """Arcseconds from the boresight along increasing azimuth (great circle) and increasing elevation.
+
+        The pixel offset is first turned by ``rotation`` onto the azimuth and
+        elevation axes (x' = cos t dx - sin t dy, y' = sin t dx + cos t dy, as in
+        the star calibration), then scaled and given the axes' directions.
+        """
+        dx, dy = x - self.cx, y - self.cy
         turn = math.radians(self.rotation)
-        return u * math.cos(turn) - v * math.sin(turn), u * math.sin(turn) + v * math.cos(turn)
+        c, s = math.cos(turn), math.sin(turn)
+        return self.x_sign * (c * dx - s * dy) * self.sx, self.y_sign * (s * dx + c * dy) * self.sy
 
     def horizontal(self, x: float, y: float) -> tuple[float, float]:
         """Azimuth and elevation (degrees, the header's convention) of pixel position (x, y)."""
@@ -903,7 +912,8 @@ class SettingsPanel(QDialog):
         self.x_combo = self._combo(CHOICES["x_az"])
         self.y_combo = self._combo(CHOICES["y_el"])
         self.rotation_spin = self._spin(*RANGES["rotation"], 3, "°", 0.1)
-        self.rotation_spin.setToolTip("相机相对方位、高度方向转过的角度，逆时针为正；先按上面两项翻转坐标轴，再旋转")
+        self.rotation_spin.setToolTip("探测器轴相对方位、高度轴的旋转：像素偏移先按此角度旋转（屏幕上逆时针为正），"
+                                      "再按上面两项换算为方位、高度偏移。\n默认 +0.342° 为 2026-12-08 恒星漂移实测")
         form.addRow("x 增大（向右）", self.x_combo)
         form.addRow("y 增大（向上）", self.y_combo)
         form.addRow("旋转", self.rotation_spin)
@@ -923,6 +933,7 @@ class SettingsPanel(QDialog):
         center.addWidget(QLabel("Y", self))
         center.addWidget(self.cy_spin)
         self.scale_check = QCheckBox("取头信息（ANGRESX/ANGRESY）", self)
+        self.scale_check.setToolTip("不勾选时用右侧数值。默认 1.925″/px 为恒星穿越实测，姚安帧头的 ANGRESX 写的是 1.94″/px")
         self.scale_spin = self._spin(*RANGES["scale"], 4, " ″/px", 0.01)
         scale = QHBoxLayout()
         scale.addWidget(self.scale_check)
