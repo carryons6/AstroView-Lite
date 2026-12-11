@@ -8,7 +8,7 @@
 | --- | --- |
 | 源码 | 工作树 `C:\Users\11141\Desktop\AstroView-Lite\.claude\worktrees\autocompact-1m-2545c9`，分支 `claude/altaz-radec`（未推送） |
 | 基线 | Codex 的 0.3.4（`667a6da`，分支 `codex/plugin-import-validation`，尚未合入 `master`）。主工作区 `C:\Users\11141\Desktop\AstroView-Lite` 仍在 Codex 的分支上，不含本次改动。 |
-| 本次提交 | `d85e9d2`（1.0.0）、`6b396c1`（1.0.1，按恒星标定更正方向）、`394e90e`（1.1.0，标定绑定望远镜），以及分支末端的 1.2.0 提交（洪河测站，按望远镜保存关键字与折射） |
+| 本次提交 | `d85e9d2`（1.0.0）、`6b396c1`（1.0.1，按恒星标定更正方向）、`394e90e`（1.1.0，标定绑定望远镜），`6acfd8e`（1.2.0，洪河测站，按望远镜保存关键字与折射）。其后只有一个记录本文提交号的文档提交 |
 | 交付物 | `%USERPROFILE%\Desktop\AVL\AstroViewLite-0.3.4-win64-plugins.zip`，SHA-256 `c858e4feb2d94acbd7aeb4d33a436c667e33ed87fe0d24eb0abf3a9211fb5478`，27 个条目，10 个插件。主程序沿用桌面 `AVL` 中 Codex 的 `AstroViewLite-0.3.4-win64-portable.zip`，代码未改。 |
 | 说明文档 | [交付说明](交付说明_地平式赤经赤纬_Opus5.5.md)（实现、各版本更正和验证数据）、[README](README.md) 中 `altaz_radec`、`moving_target`、`observatory_sites` 三节、[交接记录](交接记录.md) 末尾四条 |
 
