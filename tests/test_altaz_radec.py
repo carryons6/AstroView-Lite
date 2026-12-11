@@ -302,6 +302,35 @@ class ConversionTests(unittest.TestCase):
         moved = az.separation(first[0][0], first[1][0], second[0][0], second[1][0])
         self.assertAlmostEqual(moved, az.refraction(refracted.atmosphere, refracted.el), delta=1.0)
         self.assertGreater(moved, 60)
+        # Low-elevation refraction stays positive and matches ERFA clamp (never goes negative near the horizon).
+        at_5 = az.refraction(refracted.atmosphere, 5.0)
+        at_1 = az.refraction(refracted.atmosphere, 1.0)
+        at_01 = az.refraction(refracted.atmosphere, 0.1)
+        self.assertGreater(at_5, 200.0)
+        self.assertGreater(at_1, at_5)
+        self.assertGreater(at_01, 400.0)
+        self.assertAlmostEqual(at_1, at_01, delta=100.0)
+
+    def test_read_site_falls_back_to_telescope_catalogue(self):
+        yaoan_site = SITES.get("yaoan")
+
+        class TelescopeOnlySites:
+            def get(self, name):
+                raise KeyError(name)
+
+            def get_telescope(self, name):
+                if name == "YaoAn-01":
+                    return SITES.get_telescope(name)
+                raise KeyError(name)
+
+            def site_of(self, telescope):
+                return yaoan_site
+
+        bare = mt.Cards({k: v for k, v in YAOAN.items() if k not in ("LONGITUD", "LATITUDE", "ALTITUDE")})
+        site = az.read_site(bare, TelescopeOnlySites())
+        self.assertIsInstance(site, az.Site)
+        self.assertEqual((site.lon, site.lat, site.height), (101.18167, 25.52694, 2015.0))
+        self.assertIn("TELESCOP=YaoAn-01", site.source)
 
     def test_wcs_matches_the_exact_transform_across_the_frame(self):
         for el in (34.61818, 10.0):
@@ -423,10 +452,32 @@ class WindowTests(unittest.TestCase):
 
     def test_actions_and_shortcuts(self):
         info = self.host.get("altaz_radec")
-        self.assertEqual([a.text() for a in info.actions],
+        direct = [a for a in info.actions if a.menu() is None]
+        self.assertEqual([a.text() for a in direct],
                          ["解算赤经赤纬", "赤经赤纬设置…", "复制赤经赤纬", "清除赤经赤纬标记", "赤经赤纬 HUD"])
-        self.assertEqual([a.shortcut().toString() for a in info.actions], ["D", "Shift+D", "", "", ""])
+        self.assertEqual([a.shortcut().toString() for a in direct], ["D", "Shift+D", "", "", ""])
+        submenus = [a for a in info.actions if a.menu() is not None]
+        self.assertEqual([a.text() for a in submenus], ["赤经赤纬"])
+        self.assertEqual([a.text() for a in submenus[0].menu().actions()],
+                         ["赤经赤纬设置…", "复制赤经赤纬", "清除赤经赤纬标记"])
         self.assertEqual(info.warnings, [])
+
+    def test_hud_action_reflects_visibility_and_toggles_before_d(self):
+        self.open(self.frames[1])
+        self.assertFalse(self.plugin.hud_action.isChecked())
+        self.assertIsNone(self.canvas.hud("altaz_radec"))
+        # Changing a setting before D was used must not falsely check the HUD toggle.
+        self.plugin.update_settings({"temperature": 12.0})
+        self.assertFalse(self.plugin.hud_action.isChecked())
+        self.assertIsNone(self.canvas.hud("altaz_radec"))
+        # First toggle turns HUD on immediately even before D is pressed.
+        self.plugin.hud_action.trigger()
+        self.assertTrue(self.plugin.hud_action.isChecked())
+        self.assertIsNotNone(self.canvas.hud("altaz_radec"))
+        # Second toggle hides it again.
+        self.plugin.hud_action.trigger()
+        self.assertFalse(self.plugin.hud_action.isChecked())
+        self.assertIsNone(self.canvas.hud("altaz_radec"))
 
     def test_d_solves_the_clicked_target(self):
         self.open(self.frames[1])  # the target 25 px right of and 18 px below the boresight
@@ -592,6 +643,17 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.plugin.current().ra, solved.ra)  # this frame keeps the 40 cm telescope's values
         panel.reset_profile_button.click()
         self.assertEqual(self.plugin.settings["profiles"]["generic"]["rotation"], 0.0)
+        # Clicking 全部恢复默认 resets every profile and atmospheric setting (QPushButton.clicked passes bool).
+        self.plugin.update_settings({"temperature": 25.0, "profiles": {"yaoan-40cm": {"rotation": 4.0}}})
+        panel.reset_button.click()
+        self.assertEqual(self.plugin.settings["temperature"], az.DEFAULTS["temperature"])
+        self.assertEqual(self.plugin.settings["profiles"]["yaoan-40cm"]["rotation"], 0.342)
+        # Closing and reopening the panel on the same frame snaps back to that frame's profile.
+        panel.profile_combo.setCurrentIndex(panel.profile_combo.findData("generic"))
+        self.assertEqual(panel.profile(), "generic")
+        panel.close()
+        self.plugin.open_panel()
+        self.assertEqual(panel.profile(), "yaoan-40cm")
         # A frame from another telescope: the generic profile, marked as not calibrated; the panel follows it.
         other = self.dir / "other"
         other.mkdir()

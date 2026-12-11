@@ -175,6 +175,12 @@ class StackingTests(unittest.TestCase):
                         progress=lambda done, total, text: steps.append((done, total, text)) or True)
         self.assertEqual(steps[0][1], 3 * 7)  # 12 rows in blocks of 5
         self.assertIn("第 1–5 行", steps[0][2])
+        # High-pedestal images avoid catastrophic cancellation in clipped_mean variance.
+        pedestal = np.full((10, 4, 4), 1.0e7, dtype=np.float64)
+        pedestal += np.linspace(-1.0, 1.0, 10)[:, None, None]
+        pedestal[0, 2, 2] += 500.0  # outlier must be clipped despite 1e7 pedestal
+        cleaned, _ = st.clipped_mean(pedestal, 3.0)
+        self.assertAlmostEqual(float(cleaned[2, 2]), float(np.mean(pedestal[1:, 2, 2])), delta=0.5)
 
     def test_skipped_frames_cubes_and_stopping(self):
         paths = self.frames(3)
@@ -352,6 +358,22 @@ class PanelTests(unittest.TestCase):
         single = self.host.service("moving_target")
         single.update_settings({"time_mode": "index"})
         self.assertFalse(self.tool.ordering().by_time)  # the user's choice there applies here too
+        # Custom exposure_key and cache invalidation when moving_target time rules change.
+        c = write(self.dir / "custom" / "c.fits", frame(0), BASE, exposure=0.0, MYTIME="2026-03-01T20:00:00", MYEXP=120.0)
+        d = write(self.dir / "custom" / "d.fits", frame(1), BASE, exposure=0.0, MYTIME="2026-03-01T20:00:30", MYEXP=10.0)
+        self.open(self.dir / "custom")
+        single.update_settings({"time_mode": "key", "time_key": "MYTIME", "time_meaning": "start",
+                                "exposure_key": "MYEXP"})
+        self.assertFalse(self.tool.times.cached(c, 0))  # rule change invalidated stale cache
+        self.assertEqual(self.tool.ordering().paths, (d, c))  # d mid = +35s < c mid = +60s
+        # Re-entrancy guard blocks a second concurrent stack() call.
+        self.tool._stacking = True
+        try:
+            with mock.patch.object(st, "stack_frames") as run_stack:
+                self.assertIsNone(self.tool.stack([c, d], "blocked"))
+                run_stack.assert_not_called()
+        finally:
+            self.tool._stacking = False
 
     def test_panel_ranges_stack_and_export(self):
         paths = write_sequence(self.dir / "seq")  # f08 … f01 in time order

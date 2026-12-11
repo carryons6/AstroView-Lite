@@ -995,7 +995,15 @@ class HeaderCache:
         key = (path, hdu)
         entry = self._entries.get(key)
         if entry is None or entry["stamp"] != stamp:
-            entry = {"stamp": stamp, "cards": _read_cards(path, hdu)}
+            cards = _read_cards(path, hdu)
+            resolved = (path, cards[1]) if hdu is None and cards is not None else None
+            existing = self._entries.get(resolved) if resolved is not None else None
+            if existing is not None and existing["stamp"] == stamp:
+                entry = existing
+            else:
+                entry = {"stamp": stamp, "cards": cards}
+                if resolved is not None:
+                    self._entries[resolved] = entry
             self._entries[key] = entry
         return entry
 
@@ -1052,10 +1060,13 @@ class HeaderCache:
         if cards is None or cards.image is None:
             return None
         width, height = cards.image.get("NAXIS1"), cards.image.get("NAXIS2")
-        return (height, width) if isinstance(width, int) and isinstance(height, int) else None
+        if (isinstance(width, int) and not isinstance(width, bool) and width > 0
+                and isinstance(height, int) and not isinstance(height, bool) and height > 0):
+            return (height, width)
+        return None
 
     def prediction(self, solution, path: Path, hdu: int | None, *, frame=None, wcs=None) -> Prediction | None:
-        if solution is None or not solution.ok:
+        if solution is None or not solution.ok or solution.time_of(path) is None:
             return None
         if frame is not None and frame.path == path:
             if not frame.is_fits or frame.data is None:
@@ -1998,7 +2009,7 @@ class MovingTargetTracker:
         return columns, rows
 
     def export_notes(self) -> list[str]:
-        return table_notes("moving_target 1.5.1", self.settings,
+        return table_notes("moving_target 1.5.2", self.settings,
                            [fit_note("track", self.settings["model"], self.solution)]
                            + pointing_notes(self.pointing_service(), self.positions.values()))
 

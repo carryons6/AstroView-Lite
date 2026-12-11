@@ -195,10 +195,21 @@ class InteractionTests(unittest.TestCase):
         self.open(self.ramp_files(1)[0])
         centre = QPoint(self.window.canvas.width() // 2, self.window.canvas.height() // 2)
         menu = self.window.context_menu(centre)
-        texts = [action.text() for action in menu.actions()]
-        for expected in ("复制此处坐标", "复制文件路径", "在资源管理器中显示", "拉伸", "显示范围", "反色", "快捷键"):
+        top = [action for action in menu.actions() if not action.isSeparator()]
+        texts = [action.text() for action in top]
+        for expected in ("复制此处坐标", "文件", "最近打开", "拉伸", "显示范围", "反色", "锁定范围", "视图与调整", "插件…", "快捷键"):
             self.assertIn(expected, texts)
-        copy_here = next(a for a in menu.actions() if a.text() == "复制此处坐标")
+        file_menu = next(a.menu() for a in top if a.text() == "文件")
+        self.assertEqual([a.text() for a in file_menu.actions() if not a.isSeparator()],
+                         ["打开", "打开文件夹", "复制文件路径", "在资源管理器中显示", "跟随最新文件"])
+        view_menu = next(a.menu() for a in top if a.text() == "视图与调整")
+        self.assertEqual([a.text() for a in view_menu.actions() if not a.isSeparator()],
+                         ["适应窗口", "1:1", "手动设置显示范围…", "重置对比度/亮度", "头信息", "全屏"])
+        for action in top:
+            if action.menu() is not None:
+                self.assertFalse(any(sub.menu() is not None for sub in action.menu().actions()),
+                                 f"nested submenu under {action.text()}")
+        copy_here = next(a for a in top if a.text() == "复制此处坐标")
         self.assertTrue(copy_here.isEnabled())
         copy_here.trigger()
         self.assertTrue(QGuiApplication.clipboard().text().startswith("f1.fits  X "))

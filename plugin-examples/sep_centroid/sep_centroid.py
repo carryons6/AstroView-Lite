@@ -528,4 +528,4 @@ def register(context):
 
     measure_action = context.add_action("测量质心", start, shortcut="Q", name="measure", needs_image=True,
                                         tip="单击目标，用 SEP 窗口质心定位并画圈")
-    context.add_action("清除质心标记", api.clear, name="clear", needs_image=True)
+    api.clear_action = context.add_action("清除质心标记", api.clear, name="clear", needs_image=True)

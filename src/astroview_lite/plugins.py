@@ -954,6 +954,7 @@ class PluginHost(QObject):
             return
         action = QAction(SHORTCUTS_TEXT, self.window)
         action.setToolTip("更改插件功能的快捷键")
+        action.setProperty("pluginManagement", True)
         action.triggered.connect(self.edit_shortcuts)
         self.window.addAction(action)
         self.window.plugin_actions.append(action)

@@ -62,7 +62,7 @@ from PySide6.QtWidgets import (
 
 LOG = logging.getLogger("astroview_lite.altaz_radec")
 TITLE = "地平式赤经赤纬"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 SETTINGS_KEY = "altaz/v3"  # per telescope since 1.1.0; v1 and v2 had one orientation for all: not carried over
 PANEL_POS_KEY = "panel_pos"
 
@@ -91,8 +91,8 @@ CALIBRATIONS = {
                    "x_az": "increase", "y_el": "decrease", "rotation": 0.342, "center_auto": True,
                    "center_x": 0.0, "center_y": 0.0, "scale_auto": False, "scale": 1.925},
     # 洪河测站 40CM多波段望远镜 (TELESCOP = HongHe-01): the same telescope and camera model as YaoAn-01 (APERTURE 400,
-    # FOCALLEN 1594, Leadingoe FPA0640P15F). The 2026-12-11 frames (a parked telescope on geostationary targets) hold
-    # no field star to calibrate on, so it starts from YaoAn-01's values.
+    # FOCALLEN 1594, Leadingoe FPA0640P15F). Only one faint field star (T1 in 2026-12-11 OBJ2) has been measured so
+    # far, not enough to change the defaults, so it starts from YaoAn-01's values until more star tracks are available.
     "honghe-40cm": {"az_key": "AZIMUTH", "el_key": "ELEVATIO", "refraction": True,
                     "x_az": "increase", "y_el": "decrease", "rotation": 0.342, "center_auto": True,
                     "center_x": 0.0, "center_y": 0.0, "scale_auto": False, "scale": 1.925},
@@ -302,7 +302,14 @@ def read_site(cards, sites=None) -> Site | str:
             try:
                 site = sites.get(name)
             except KeyError:
-                continue
+                site = None
+                if callable(getattr(sites, "get_telescope", None)) and callable(getattr(sites, "site_of", None)):
+                    try:
+                        site = sites.site_of(sites.get_telescope(name))
+                    except KeyError:
+                        site = None
+                if site is None:
+                    continue
             return Site(site.longitude_deg, site.latitude_deg, site.altitude_m, f"{site.name}（{key}={name.strip()}）")
     return "头信息中没有站址（LONGITUD/LATITUDE），观测站目录中也查不到该望远镜"
 
@@ -535,7 +542,9 @@ def refraction(atmosphere: Atmosphere | None, el: float) -> float | None:
         return None
     import erfa
     refa, refb = erfa.refco(atmosphere.pressure, atmosphere.temperature, atmosphere.humidity, atmosphere.wavelength)
-    tan_z = math.tan(math.radians(90 - el))
+    # Match ERFA eraAtoiq's horizon clamp (SELMIN = 0.05) so very low elevations do not diverge negative.
+    rad = math.radians(el)
+    tan_z = math.cos(rad) / max(math.sin(rad), 0.05)
     return math.degrees(refa * tan_z + refb * tan_z ** 3) * 3600
 
 
@@ -656,17 +665,25 @@ class AltAzRadec:
         self.hud = context.hud()
         self.hud.set_title(TITLE)
         self.hud.on_click(self.open_panel)
+        use_menu = callable(getattr(context, "add_menu", None))
+        extra = {"in_context_menu": False} if use_menu else {}
         self.solve_action = context.add_action("解算赤经赤纬", self.start_solve, shortcut="D", name="solve",
                                                needs_image=True, tip="单击目标，由帧头的地平式指向解算赤经赤纬")
         self.panel_action = context.add_action("赤经赤纬设置…", self.open_panel, shortcut="Shift+D", name="panel",
-                                               tip="图像方向、像素比例、站址与大气折射")
+                                               tip="图像方向、像素比例、站址与大气折射", **extra)
         self.copy_action = context.add_action("复制赤经赤纬", self.copy_result, name="copy", needs_image=True,
-                                              tip="复制本帧解算结果：赤经赤纬（六十进制和度）、时刻和像素位置")
-        self.clear_action = context.add_action("清除赤经赤纬标记", self.clear, name="clear", needs_image=True)
+                                              tip="复制本帧解算结果：赤经赤纬（六十进制和度）、时刻和像素位置", **extra)
+        self.clear_action = context.add_action("清除赤经赤纬标记", self.clear, name="clear", needs_image=True, **extra)
         self.hud_action = context.add_action("赤经赤纬 HUD", self.toggle_hud, name="hud",
                                              tip="在图像上显示解算结果和本帧指向")
         self.hud_action.setCheckable(True)
-        self.hud_action.setChecked(self.settings["hud"])
+        self.hud_action.setChecked(False)
+        self.menu = None
+        if use_menu:
+            self.menu = context.add_menu("赤经赤纬", tip="赤经赤纬设置、复制结果与清除标记")
+            self.menu.addAction(self.panel_action)
+            self.menu.addAction(self.copy_action)
+            self.menu.addAction(self.clear_action)
         self._notify = QTimer(interval=NOTIFY_MS, singleShot=True)
         self._notify.timeout.connect(self._notify_trackers)
         context.on_frame_changed(self.refresh)
@@ -699,7 +716,6 @@ class AltAzRadec:
             return
         self.settings = updated
         self.context.set_setting(SETTINGS_KEY, json.dumps(updated))
-        self.hud_action.setChecked(updated["hud"])
         if changed & GEOMETRY_KEYS:
             self._version += 1
             self._centres.clear()
@@ -708,7 +724,7 @@ class AltAzRadec:
 
     def reset(self, profile: str | None = None) -> None:
         """Back to the defaults: one profile's geometry (its calibration), or every setting but the HUD switch."""
-        if profile is not None:
+        if isinstance(profile, str):
             self.update_settings({"profiles": {profile: profile_defaults(profile)}})
         else:
             self.update_settings(check_settings({"hud": self.settings["hud"]}))
@@ -988,21 +1004,27 @@ class AltAzRadec:
             rows.append(("UT1", iers_note(status)))
         return rows + [("", "")] + self.pointing_rows(pointing)
 
+    def _hud_shown(self) -> bool:
+        return bool(self.settings["hud"] and self.used)
+
     def _update_hud(self, frame=None, solved=None) -> None:
-        shown = self.settings["hud"] and self.used
+        shown = self._hud_shown()
+        self.hud_action.setChecked(shown)
         self.hud.set_visible(shown)
         if shown:
             self.hud.set_rows(self.hud_rows(frame, solved))
 
     def toggle_hud(self) -> None:
-        self.used = True
-        self.update_settings({"hud": not self.settings["hud"]})
-        self.hud_action.setChecked(self.settings["hud"])
+        show = not self._hud_shown()
+        if show:
+            self.used = True
+        self.update_settings({"hud": show})
         self.refresh()
 
     def open_panel(self) -> None:
         if self.panel is None:
             self.panel = SettingsPanel(self, self.context.dialog_parent())
+        self.panel._shown_profile = None
         self.panel.refresh()
         self.panel.show()
         self.panel.raise_()
@@ -1153,8 +1175,8 @@ class SettingsPanel(QDialog):
             check.toggled.connect(self._changed)
         for edit in (self.az_edit, self.el_edit):
             edit.editingFinished.connect(self._changed)
-        self.reset_profile_button.clicked.connect(lambda: plugin.reset(self.profile()))
-        self.reset_button.clicked.connect(plugin.reset)
+        self.reset_profile_button.clicked.connect(lambda _=False: plugin.reset(self.profile()))
+        self.reset_button.clicked.connect(lambda _=False: plugin.reset())
         self.copy_button.clicked.connect(plugin.copy_result)
         self.close_button.clicked.connect(self.close)
         self._restore_position()

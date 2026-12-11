@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 
 LOG = logging.getLogger("astroview_lite.image_stack")
 TITLE = "图像叠加"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 SETTINGS_KEY = "stack/v1"
 PANEL_POS_KEY = "panel_pos"
 
@@ -206,16 +206,21 @@ class TimeReader:
         return json.dumps({k: settings[k] for k in ("time_mode", "time_key", "time_meaning", "time_unit",
                                                      "exposure_key")}, sort_keys=True)
 
-    def cached(self, path: Path, hdu) -> bool:
-        return (path, hdu) in self._cache
-
-    def time(self, path: Path, hdu: int | None) -> FrameTime:
+    def sync_rules(self):
         m, settings = self.rules()
         key = (m is not None, self._key(m, settings))
         if key != self._rules_key:
             self._cache.clear()
             self._rules_key = key
             self._headers = m.HeaderCache() if m is not None else None
+        return m, settings
+
+    def cached(self, path: Path, hdu) -> bool:
+        self.sync_rules()
+        return (path, hdu) in self._cache
+
+    def time(self, path: Path, hdu: int | None) -> FrameTime:
+        m, settings = self.sync_rules()
         try:
             info = os.stat(path)
             stamp = (info.st_mtime_ns, info.st_size)
@@ -233,7 +238,9 @@ class TimeReader:
             given = m.frame_time(cards, settings)
             exposure = None
             if cards is not None:
-                exposure = next((e for e in (_number(cards.get(k)) for k in EXPOSURE_KEYS) if e is not None), None)
+                custom = settings.get("exposure_key")
+                keys = ((custom,) if isinstance(custom, str) and custom.strip() else ()) + EXPOSURE_KEYS
+                exposure = next((e for e in (_number(cards.get(k)) for k in keys) if e is not None), None)
             found = FrameTime(given.t, given.absolute, given.source, given.note, exposure, given.mid)
         self._cache[(path, hdu)] = (stamp, found)
         return found
@@ -390,15 +397,19 @@ def clipped_mean(block: np.ndarray, sigma: float, rounds: int = CLIP_ROUNDS):
     complete = bool(finite.all())  # NaN-aware medians are several times slower; use them only when needed
     median = np.median if complete else np.nanmedian
 
-    def moments(mask):
-        count = mask.sum(axis=0)
-        total = np.where(mask, block, 0.0).sum(axis=0)
-        squares = np.where(mask, block * block, 0.0).sum(axis=0)
-        return count, total, squares
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         values = block if complete else np.where(finite, block, np.nan)
         centre = median(values, axis=0)
+        shift = np.where(np.isfinite(centre), centre, 0.0)
+        shifted = block - shift
+
+        def moments(mask):
+            count = mask.sum(axis=0)
+            total = np.where(mask, shifted, 0.0).sum(axis=0)
+            squares = np.where(mask, shifted * shifted, 0.0).sum(axis=0)
+            return count, total, squares
+
         deviation = np.abs(values - centre)
         mad = 1.4826 * median(deviation, axis=0)
         count, total, squares = moments(finite)
@@ -414,9 +425,9 @@ def clipped_mean(block: np.ndarray, sigma: float, rounds: int = CLIP_ROUNDS):
                 break
             keep = new
             count, total, _ = moments(keep)
-            centre = np.where(count > 0, total / np.maximum(count, 1), centre)
+            centre = np.where(count > 0, shift + total / np.maximum(count, 1), centre)
         count, total, _ = moments(keep)
-        return np.where(count > 0, total / np.maximum(count, 1), np.nan), count
+        return np.where(count > 0, shift + total / np.maximum(count, 1), np.nan), count
 
 
 def _require_frames(used, skipped) -> None:
@@ -613,6 +624,7 @@ class StackTool:
         self.result: StackResult | None = None
         self.panel: StackPanel | None = None
         self.reading_stopped = False  # the user stopped reading times; file order until the panel is opened again
+        self._stacking = False
         self.opener = context.open_window  # replaceable in tests
         self.action = context.add_action("图像叠加…", self.open_panel, shortcut="A", name="panel",
                                          tip="按时间顺序叠加当前帧前后的多帧，在新窗口查看并导出 FITS")
@@ -651,6 +663,7 @@ class StackTool:
         frame = self.frame()
         hdu = frame.hdu if frame is not None else None
         paths = self.context.files().paths
+        self.times.sync_rules()
         uncached = [p for p in paths if not self.times.cached(p, hdu)]
         if uncached and self.reading_stopped:
             return self._unread(paths)
@@ -705,6 +718,8 @@ class StackTool:
     # ------------------------------------------------------------ stacking
     def stack(self, paths, name: str = "") -> StackResult | None:
         """Stack ``paths`` (in order) with the current settings and open the result in a new window."""
+        if self._stacking:
+            return None
         frame = self.frame()
         if frame is None:
             self.context.toast("图像叠加只适用于 FITS 图像")
@@ -713,6 +728,9 @@ class StackTool:
         if len(paths) < 2:
             self.context.toast("至少需要 2 帧")
             return None
+        self._stacking = True
+        if self.panel is not None:
+            self.panel.stack_button.setEnabled(False)
         progress = QProgressDialog("正在叠加…", "停止", 0, 100, self.context.dialog_parent())
         progress.setWindowTitle(TITLE)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -726,22 +744,28 @@ class StackTool:
             QApplication.processEvents()
             return not progress.wasCanceled()
         try:
-            result = stack_frames(paths, frame.hdu, frame.plane, self.settings["method"], self.settings["clip"], report)
-        except Stopped:
-            self.context.toast("已停止叠加")
-            return None
-        except (ValueError, MemoryError) as exc:
-            self.context.toast(f"无法叠加：{exc}")
-            return None
+            try:
+                result = stack_frames(paths, frame.hdu, frame.plane, self.settings["method"], self.settings["clip"],
+                                      report)
+            except Stopped:
+                self.context.toast("已停止叠加")
+                return None
+            except (ValueError, MemoryError) as exc:
+                self.context.toast(f"无法叠加：{exc}")
+                return None
+            finally:
+                progress.close()
+                progress.deleteLater()
+            ordering_times = {p: self.times.time(p, frame.hdu) for p in result.used}
+            result.header = stack_header(result, ordering_times)
+            result.name = safe_name(name) or self.default_name(result.used)
+            self.result = result
+            self._open(result)
+            return result
         finally:
-            progress.close()
-            progress.deleteLater()
-        ordering_times = {p: self.times.time(p, frame.hdu) for p in result.used}
-        result.header = stack_header(result, ordering_times)
-        result.name = safe_name(name) or self.default_name(result.used)
-        self.result = result
-        self._open(result)
-        return result
+            self._stacking = False
+            if self.panel is not None:
+                self.panel._show_range()
 
     def _open(self, result: StackResult) -> None:
         folder = temp_folder()

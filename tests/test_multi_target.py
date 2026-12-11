@@ -147,10 +147,17 @@ class MultiTargetTests(unittest.TestCase):
 
     def test_takes_over_m_shift_m_and_the_hud(self):
         info = self.host.get("multi_target")
-        self.assertEqual([a.text() for a in info.actions], ["标记新目标", "多目标模式"])
-        self.assertEqual([a.shortcut().toString() for a in info.actions], ["", ""])
+        direct = [a for a in info.actions if a.menu() is None]
+        self.assertEqual([a.text() for a in direct], ["标记新目标", "多目标模式"])
+        self.assertEqual([a.shortcut().toString() for a in direct], ["", ""])
+        submenus = [a for a in info.actions if a.menu() is not None]
+        self.assertEqual([a.text() for a in submenus], ["移动目标"])
+        submenus[0].menu().aboutToShow.emit()
+        self.assertEqual([a.text() for a in submenus[0].menu().actions() if not a.isSeparator()],
+                         ["移动目标面板…", "标记新目标", "多目标模式"])
         self.assertEqual(info.warnings, [])
         self.assertTrue(self.tracker.mode_action.isChecked())
+        self.assertIs(self.tracker.headers, self.single.headers)
         model = self.host.service("moving_target_model")
         self.assertIs(model, sys.modules["astroview_lite_plugin_moving_target"])
         self.assertIs(self.tracker.m, model)
@@ -543,6 +550,24 @@ class MultiTargetTests(unittest.TestCase):
         self.assertEqual(set(t1.positions), {frames[0], frames[2]})
         # The mode is remembered.
         self.assertTrue(self.single._read_settings()["multi"])
+
+    def test_enter_refreshes_non_linked_targets_world_coords(self):
+        truth = write_sequence(self.dir / "seq", names="AB", count=3)
+        frames = list(truth["A"])
+        self.open(self.dir / "seq")
+        t1 = self.tracker.target("T1") if self.tracker.targets else None
+        self.mark(truth, "A", frames[0])
+        self.mark(truth, "B", frames[0], new=True)
+        t1, t2 = self.tracker.targets
+        self.assertIs(self.tracker.active, t2)
+        self.assertTrue(self.single.set_multi(False))
+        # Simulate altaz_radec updating while in single mode: enter() must refresh T1 too.
+        with mock.patch.object(self.single, "update_world", wraps=self.single.update_world) as upd:
+            self.assertTrue(self.single.set_multi(True))
+            upd.assert_called_once()
+            refreshed = list(upd.call_args.args[0])
+            self.assertIn(t1.positions[frames[0]], refreshed)
+            self.assertIn(t2.positions[frames[0]], refreshed)
 
     def test_track_all_takes_out_positions_that_do_not_belong(self):
         truth = write_sequence(self.dir / "seq")

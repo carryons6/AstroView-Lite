@@ -1,7 +1,7 @@
 {
   "id": "sep_hud",
   "name": "SEP HUD 与参数",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "api_version": 1,
   "module": "sep_hud",
   "requires": ["sep_centroid"],

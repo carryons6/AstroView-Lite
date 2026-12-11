@@ -203,8 +203,11 @@ class PluginManagerTests(unittest.TestCase):
         self.window.toggle_help()
 
         menu = self.window.context_menu(QPoint(10, 10))
-        menu_texts = [a.text() for a in menu.actions()]
-        self.assertIn("插件…", menu_texts)
+        actions = menu.actions()
+        menu_texts = [a.text() for a in actions]
+        self.assertIn("插件管理", menu_texts)
+        manage_menu = next(a.menu() for a in actions if a.text() == "插件管理")
+        self.assertEqual([a.text() for a in manage_menu.actions()], ["插件…", "插件快捷键…"])
         self.assertEqual(menu_texts.count("快速标记"), 1)
         menu.deleteLater()
 

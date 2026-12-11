@@ -347,27 +347,43 @@ class HudManagerReleaseIntegrationTests(unittest.TestCase):
         self.assertEqual({e.plugin_id for e in manager.entries()}, {"sep_hud", "moving_target", "altaz_radec"})
         self.assertTrue(self.host.service("moving_target").set_multi(False))
 
-        # Top-level context menu folds SEP HUD and 移动目标 HUD, keeps non-HUD actions.
-        top_texts = [a.text() for a in self.window.context_menu(QPoint(10, 10)).actions() if not a.isSeparator()]
-        self.assertIn("HUD 管理", top_texts)
-        self.assertIn("SEP 参数…", top_texts)
-        self.assertIn("标记移动目标", top_texts)
-        self.assertIn("移动目标面板…", top_texts)
-        self.assertIn("导出显示图像…", top_texts)
-        self.assertNotIn("SEP HUD", top_texts)
-        self.assertNotIn("移动目标 HUD", top_texts)
-        self.assertIn("多目标模式", top_texts)
-        self.assertNotIn("标记新目标", top_texts)  # only in the multi-target mode
-        self.assertNotIn("暂收全部 HUD", top_texts)
+        # Top-level context menu keeps primary actions 1-click and groups options into 1-level submenus.
+        menu = self.window.context_menu(QPoint(10, 10))
+        top_actions = [a for a in menu.actions() if not a.isSeparator()]
+        top_texts = [a.text() for a in top_actions]
+        for expected in ("复制此处坐标", "文件", "最近打开", "拉伸", "显示范围", "反色", "锁定范围", "视图与调整",
+                         "测量质心", "标记移动目标", "解算赤经赤纬", "图像叠加…", "导出显示图像…",
+                         "SEP 质心", "移动目标", "赤经赤纬", "HUD 管理", "插件管理", "快捷键"):
+            self.assertIn(expected, top_texts)
+        for hidden in ("SEP HUD", "移动目标 HUD", "赤经赤纬 HUD", "暂收全部 HUD",
+                       "SEP 参数…", "清除质心标记", "移动目标面板…", "多目标模式", "标记新目标",
+                       "赤经赤纬设置…", "复制赤经赤纬", "清除赤经赤纬标记"):
+            self.assertNotIn(hidden, top_texts)
+        for action in top_actions:
+            if action.menu() is not None:
+                self.assertFalse(any(sub.menu() is not None for sub in action.menu().actions()),
+                                 f"nested submenu under {action.text()}")
+        sep_menu = next(a.menu() for a in top_actions if a.text() == "SEP 质心")
+        self.assertEqual([a.text() for a in sep_menu.actions() if not a.isSeparator()], ["SEP 参数…", "清除质心标记"])
+        mt_menu = next(a.menu() for a in top_actions if a.text() == "移动目标")
+        mt_menu.aboutToShow.emit()
+        self.assertEqual([a.text() for a in mt_menu.actions() if not a.isSeparator()], ["移动目标面板…", "多目标模式"])
+        az_menu = next(a.menu() for a in top_actions if a.text() == "赤经赤纬")
+        self.assertEqual([a.text() for a in az_menu.actions() if not a.isSeparator()],
+                         ["赤经赤纬设置…", "复制赤经赤纬", "清除赤经赤纬标记"])
+        menu.deleteLater()
 
-        # Submenu contains SEP HUD (unchecked by default) and 移动目标 HUD (checked by default).
+        # Submenu contains SEP HUD (unchecked), 移动目标 HUD (checked), and 赤经赤纬 HUD (unchecked before D).
         manager.menu.aboutToShow.emit()
         sep_item = _menu_action(manager.menu, "SEP HUD")
         mt_item = _menu_action(manager.menu, "移动目标 HUD")
+        az_item = _menu_action(manager.menu, "赤经赤纬 HUD")
         self.assertIsNotNone(sep_item)
         self.assertIsNotNone(mt_item)
+        self.assertIsNotNone(az_item)
         self.assertFalse(sep_item.isChecked())
         self.assertTrue(mt_item.isChecked())
+        self.assertFalse(az_item.isChecked())
         self.assertIsNone(_menu_action(manager.menu, "多目标 HUD"))
 
         # Open a synthetic star FITS, mark moving target, enable SEP HUD, then collapse & expand both.
@@ -412,13 +428,15 @@ class HudManagerReleaseIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.window.canvas.hud("sep_hud"))
         self.assertIsNone(self.window.canvas.hud("moving_target"))
 
-        # Show all re-enables both.
+        # Show all re-enables all three HUDs (including altaz_radec before D was pressed).
         manager.show_all()
         self.assertTrue(sep_item.isChecked())
         self.assertTrue(mt_item.isChecked())
+        self.assertTrue(az_item.isChecked())
         self.assertTrue(tracker.settings["hud"])
         self.assertIsNotNone(self.window.canvas.hud("sep_hud"))
         self.assertIsNotNone(self.window.canvas.hud("moving_target"))
+        self.assertIsNotNone(self.window.canvas.hud("altaz_radec"))
 
 
 if __name__ == "__main__":

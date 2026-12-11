@@ -596,10 +596,31 @@ class SepHudController:
         self.toggle_action.setCheckable(True)
         self.toggle_action.setChecked(visible)
 
-        self.params_action = context.add_action(
-            "SEP 参数…", self.open_params, shortcut="Shift+Q", name="params",
-            tip="打开 SEP 质心测量参数面板",
+        clear_action = getattr(api, "clear_action", None)
+        self.menu = None
+        use_menu = (
+            clear_action is not None
+            and callable(getattr(context, "add_menu", None))
+            and callable(getattr(context, "set_action_in_context_menu", None))
         )
+        if use_menu:
+            try:
+                context.set_action_in_context_menu(clear_action, False)
+            except ValueError:
+                use_menu = False
+        if use_menu:
+            self.params_action = context.add_action(
+                "SEP 参数…", self.open_params, shortcut="Shift+Q", name="params",
+                tip="打开 SEP 质心测量参数面板", in_context_menu=False,
+            )
+            self.menu = context.add_menu("SEP 质心", tip="SEP 质心参数与标记清理")
+            self.menu.addAction(self.params_action)
+            self.menu.addAction(clear_action)
+        else:
+            self.params_action = context.add_action(
+                "SEP 参数…", self.open_params, shortcut="Shift+Q", name="params",
+                tip="打开 SEP 质心测量参数面板",
+            )
 
         self._unsubscribes.append(api.subscribe(self._on_service_event))
         if callable(getattr(api, "subscribe_picks", None)):

@@ -1073,23 +1073,26 @@ class MainWindow(QMainWindow):
     def context_menu(self, position: QPoint) -> QMenu:
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
-        menu.addAction(self.act_open)
-        menu.addAction(self.act_open_dir)
-        recent = menu.addMenu("最近打开")
-        recent.setToolTipsVisible(True)
-        self._fill_recent_menu(recent)
-        menu.addSeparator()
 
         point = self.canvas.widget_to_image(QPointF(position)) if self.canvas.has_image() else None
         text = self._copy_text(point)
         copy_here = menu.addAction("复制此处坐标")
         copy_here.setEnabled(bool(text))
         copy_here.triggered.connect(lambda: self._copy_to_clipboard(text, "已复制坐标"))
-        menu.addAction(self.act_copy_path)
-        menu.addAction(self.act_reveal)
-        menu.addSeparator()
-        menu.addAction(self.act_fit)
-        menu.addAction(self.act_actual)
+
+        file_menu = menu.addMenu("文件")
+        file_menu.setToolTipsVisible(True)
+        file_menu.addAction(self.act_open)
+        file_menu.addAction(self.act_open_dir)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_copy_path)
+        file_menu.addAction(self.act_reveal)
+        file_menu.addSeparator()
+        file_menu.addAction(self.act_follow)
+
+        recent = menu.addMenu("最近打开")
+        recent.setToolTipsVisible(True)
+        self._fill_recent_menu(recent)
         menu.addSeparator()
 
         is_fits = self._frame is not None and self._frame.is_fits
@@ -1106,17 +1109,40 @@ class MainWindow(QMainWindow):
                 action.triggered.connect(lambda _=False, c=combo, r=row: self._choose_combo(c, r))
         menu.addAction(self.act_invert)
         menu.addAction(self.act_lock)
-        menu.addAction(self.act_limits)
-        menu.addAction(self.act_reset_adjust)
-        menu.addSeparator()
-        menu.addAction(self.act_plugins)
-        for action in self.plugin_actions:
-            if not action.property("contextMenuHidden"):
+
+        view_menu = menu.addMenu("视图与调整")
+        view_menu.setToolTipsVisible(True)
+        view_menu.addAction(self.act_fit)
+        view_menu.addAction(self.act_actual)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_limits)
+        view_menu.addAction(self.act_reset_adjust)
+        view_menu.addSeparator()
+        view_menu.addAction(self.act_header)
+        view_menu.addAction(self.act_fullscreen)
+
+        visible_plugin = [a for a in self.plugin_actions if not a.property("contextMenuHidden")]
+        plugin_manage = [a for a in visible_plugin if a.property("pluginManagement")]
+        plugin_direct = [a for a in visible_plugin if not a.property("pluginManagement") and a.menu() is None]
+        plugin_submenus = [a for a in visible_plugin if not a.property("pluginManagement") and a.menu() is not None]
+        if plugin_direct or plugin_submenus:
+            menu.addSeparator()
+            for action in plugin_direct:
                 menu.addAction(action)
+            if plugin_direct and plugin_submenus:
+                menu.addSeparator()
+            for action in plugin_submenus:
+                menu.addAction(action)
+
         menu.addSeparator()
-        menu.addAction(self.act_header)
-        menu.addAction(self.act_follow)
-        menu.addAction(self.act_fullscreen)
+        if plugin_manage:
+            manage_menu = menu.addMenu("插件管理")
+            manage_menu.setToolTipsVisible(True)
+            manage_menu.addAction(self.act_plugins)
+            for action in plugin_manage:
+                manage_menu.addAction(action)
+        else:
+            menu.addAction(self.act_plugins)
         menu.addAction(self.act_help)
         return menu
 

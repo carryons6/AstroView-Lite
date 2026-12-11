@@ -209,9 +209,16 @@ def register(context):
         except LookupError:
             altaz = None
         if manager is not None:
-            top_texts = [a.text() for a in window.context_menu(QPoint(10, 10)).actions()]
+            ctx_menu = window.context_menu(QPoint(10, 10))
+            top_actions = [a for a in ctx_menu.actions() if not a.isSeparator()]
+            top_texts = [a.text() for a in top_actions]
             assert "HUD 管理" in top_texts and "SEP HUD" not in top_texts and "移动目标 HUD" not in top_texts, top_texts
             assert "赤经赤纬 HUD" not in top_texts, top_texts
+            assert "文件" in top_texts and "视图与调整" in top_texts and "插件管理" in top_texts, top_texts
+            for action in top_actions:
+                if action.menu() is not None:
+                    assert not any(sub.menu() is not None for sub in action.menu().actions()), action.text()
+            ctx_menu.deleteLater()
             huds = {"sep_hud", "moving_target"} | ({"altaz_radec"} if altaz is not None else set())
             assert {e.plugin_id for e in manager.entries()} == huds  # multi_target shares moving_target's
             key(Qt.Key.Key_W, "W", Qt.KeyboardModifier.ShiftModifier)

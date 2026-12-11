@@ -1033,6 +1033,42 @@ class TrackerTests(unittest.TestCase):
             return [line for line in text.splitlines() if not line.startswith("# AstroView Lite")]
         self.assertEqual(without_time(written.read_text(encoding="utf-8")), without_time(txt))
 
+    def test_header_cache_shape_hdu_alias_and_missing_time(self):
+        path = self.dir / "bad_shape.fits"
+        fits.PrimaryHDU(np.zeros((10, 12), np.float32)).writeto(path)
+        cache = mt.HeaderCache()
+        self.assertEqual(cache.shape(path, None), (10, 12))
+        for bad_w, bad_h in ((0, 10), (12, -3), (True, 10), (12, False)):
+            entry = cache._entry(path, 0)
+            entry["cards"] = (mt.Cards({"NAXIS1": bad_w, "NAXIS2": bad_h}), 0)
+            self.assertIsNone(cache.shape(path, 0))
+        # prefetch(paths, None) aliases the resolved HDU so wcs(path, 0) reuses the prefetched pointing WCS.
+        calls = {"many": 0, "one": 0}
+        sentinel = object()
+
+        class FakePointing:
+            def key(self):
+                return ("k", 1)
+
+            def wcs_many(self, cards_list):
+                calls["many"] += 1
+                return [sentinel for _ in cards_list]
+
+            def wcs(self, cards):
+                calls["one"] += 1
+                return object()
+
+        aliased = mt.HeaderCache(lambda: FakePointing())
+        aliased.prefetch([path], None)
+        self.assertIs(aliased.wcs(path, 0), sentinel)
+        self.assertEqual(calls, {"many": 1, "one": 0})
+        # prediction() short-circuits when solution.time_of(path) is None without reading headers/WCS.
+        fake_sol = mock.Mock(ok=True, coords="sky", time_of=lambda _p: None)
+        with mock.patch.object(aliased, "shape") as shape, mock.patch.object(aliased, "wcs") as wcs:
+            self.assertIsNone(aliased.prediction(fake_sol, path, None))
+            shape.assert_not_called()
+            wcs.assert_not_called()
+
     def test_register_needs_new_host_and_centroid(self):
         context = mock.Mock(spec=["hud", "on_frame_changed", "service"])
         with self.assertRaisesRegex(RuntimeError, "0.3.0"):

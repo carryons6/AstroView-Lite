@@ -230,7 +230,7 @@ class MultiTargetTracker:
         self.active: Target | None = None
         self.linked: Target | None = None  # the target that goes to and comes from the single track
         self._serial = 0
-        self.headers = m.HeaderCache(single.pointing_service)  # alt-az WCS where a frame has none (1.2.0)
+        self.headers = getattr(single, "headers", None) or m.HeaderCache(single.pointing_service)  # shared cache (1.2.2)
         self._times: dict = {}  # Path -> FrameTime, until the frame, the file list or the settings change
         self._fit_paths: tuple[Path, ...] = ()
         self._crossed: set = set()
@@ -244,11 +244,34 @@ class MultiTargetTracker:
         self.hud.set_title(TITLE)
         self.hud.on_click(self.open_panel)
         # M, Shift+M and the HUD switch stay moving_target's; while this mode is on they act on the targets.
-        self.new_action = context.add_action("标记新目标", lambda: self.start_mark(new=True), name="mark_new",
-                                             needs_image=True, tip="单击移动目标，作为一个新目标（多目标模式）")
-        self.mode_action = context.add_action("多目标模式", self._mode_triggered, name="mode",
-                                              tip="勾选时 M、Shift+M 和移动目标 HUD 作用于多个目标；取消即回到单目标，"
-                                                  "当前目标成为单目标轨迹")
+        panel_action = getattr(single, "panel_action", None)
+        self.menu = None
+        use_menu = (
+            panel_action is not None
+            and callable(getattr(context, "add_menu", None))
+            and callable(getattr(context, "set_action_in_context_menu", None))
+        )
+        if use_menu:
+            try:
+                context.set_action_in_context_menu(panel_action, False)
+            except ValueError:
+                use_menu = False
+        if use_menu:
+            self.new_action = context.add_action("标记新目标", lambda: self.start_mark(new=True), name="mark_new",
+                                                 needs_image=True, tip="单击移动目标，作为一个新目标（多目标模式）",
+                                                 in_context_menu=False)
+            self.mode_action = context.add_action("多目标模式", self._mode_triggered, name="mode",
+                                                  tip="勾选时 M、Shift+M 和移动目标 HUD 作用于多个目标；取消即回到单目标，"
+                                                      "当前目标成为单目标轨迹",
+                                                  in_context_menu=False)
+            self.menu = context.add_menu("移动目标", tip="移动目标面板、标记新目标与多目标模式切换")
+            self.menu.aboutToShow.connect(self._populate_menu)
+        else:
+            self.new_action = context.add_action("标记新目标", lambda: self.start_mark(new=True), name="mark_new",
+                                                 needs_image=True, tip="单击移动目标，作为一个新目标（多目标模式）")
+            self.mode_action = context.add_action("多目标模式", self._mode_triggered, name="mode",
+                                                  tip="勾选时 M、Shift+M 和移动目标 HUD 作用于多个目标；取消即回到单目标，"
+                                                      "当前目标成为单目标轨迹")
         self.mode_action.setCheckable(True)
         self.mode_action.setChecked(False)
         self._show_new_action(False)
@@ -310,7 +333,20 @@ class MultiTargetTracker:
         if not self.single.set_multi(self.mode_action.isChecked()):
             self.mode_action.setChecked(self.on)
 
+    def _populate_menu(self) -> None:
+        if self.menu is None:
+            return
+        self.menu.clear()
+        self.menu.addAction(self.single.panel_action)
+        if self.on:
+            self.menu.addAction(self.new_action)
+        self.menu.addSeparator()
+        self.menu.addAction(self.mode_action)
+
     def _show_new_action(self, visible: bool) -> None:
+        if self.menu is not None:
+            self._populate_menu()
+            return
         if callable(getattr(self.context, "set_action_in_context_menu", None)):
             self.context.set_action_in_context_menu(self.new_action, visible)
 
@@ -324,6 +360,7 @@ class MultiTargetTracker:
         self.mode_action.setChecked(True)
         self._show_new_action(True)
         self._times.clear()
+        self.single.update_world(self.all_positions())
         self.refresh()
 
     def leave(self):
@@ -1267,7 +1304,7 @@ class MultiTargetTracker:
     def export_notes(self) -> list[str]:
         lines = [self.m.fit_note(t.name, t.model, t.solution) for t in self.targets]
         lines += self.m.pointing_notes(self.single.pointing_service(), self.all_positions())
-        return self.m.table_notes("multi_target 1.2.1", self.settings, lines)
+        return self.m.table_notes("multi_target 1.2.2", self.settings, lines)
 
     def csv_text(self) -> str:
         return self.m.table_text(*self.export_rows(), "csv")
