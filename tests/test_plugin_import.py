@@ -155,7 +155,10 @@ class PluginImportTests(unittest.TestCase):
         telescope = catalog.get_telescope("YaoAn-01")
         self.assertEqual((telescope.id, telescope.name, telescope.aperture_mm), ("yaoan-40cm", "40CM多波段望远镜", 400.0))
         self.assertIs(catalog.site_of(telescope), site)
-        self.assertEqual(catalog.list_telescopes(), (telescope,))
+        self.assertIn(telescope, catalog.list_telescopes())
+        honghe = catalog.get_telescope("HongHe-01")
+        self.assertEqual((honghe.id, catalog.site_of(honghe).name), ("honghe-40cm", "洪河测站"))
+        self.assertEqual((catalog.get("洪河测站").longitude_deg, catalog.get("HongHe").latitude_deg), (133.50417, 47.58472))
 
     def test_import_unpacked_bundle_with_dependencies(self):
         source = self.root / "download"

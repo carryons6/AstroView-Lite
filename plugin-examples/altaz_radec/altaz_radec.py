@@ -9,11 +9,15 @@ tangent plane of the pointing.
 
 Directions, rotation, scale and boresight belong to the telescope (1.1.0). The
 telescope is recognised by the header's TELESCOP through the observatory_sites
-catalogue. A calibrated telescope uses its own values: the 40CM多波段望远镜 at
+catalogue. A known telescope uses its own values: the 40CM多波段望远镜 at
 姚安测站 (TELESCOP = YaoAn-01), calibrated on field stars (2026-12-06 and -08),
 has x increasing along increasing azimuth, y increasing (up on screen: FITS rows
 go up) along decreasing elevation, its detector axes turned by +0.342°, and
-1.925″ per pixel (the header's ANGRESX says 1.94″). Every other telescope uses a
+1.925″ per pixel (the header's ANGRESX says 1.94″). The 40CM多波段望远镜 at
+洪河测站 (TELESCOP = HongHe-01, 1.2.0), the same telescope and camera model, has
+not been calibrated on stars yet and starts from those values, marked as such.
+The header keywords of the pointing and whether its elevation includes
+refraction also belong to the telescope (1.2.0). Every other telescope uses a
 generic profile, marked uncalibrated: x along increasing azimuth, y along
 increasing elevation, no rotation, the header's scale. Each profile can be
 changed in the settings. Astropy then turns the
@@ -58,7 +62,7 @@ from PySide6.QtWidgets import (
 
 LOG = logging.getLogger("astroview_lite.altaz_radec")
 TITLE = "地平式赤经赤纬"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SETTINGS_KEY = "altaz/v3"  # per telescope since 1.1.0; v1 and v2 had one orientation for all: not carried over
 PANEL_POS_KEY = "panel_pos"
 
@@ -71,6 +75,8 @@ NOTIFY_MS = 250  # trackers recompute their sky positions this long after the la
 # How a telescope's pixels map onto azimuth and elevation; one profile per calibrated telescope, one for the rest.
 GENERIC = "generic"
 GENERIC_GEOMETRY = {
+    "az_key": "AZIMUTH", "el_key": "ELEVATIO",  # header keywords of the pointing (e.g. OBJCTAZ/OBJCTALT for ASCOM)
+    "refraction": True,  # the header's elevation is observed (refraction included): remove it
     "x_az": "increase",  # x increasing (to the right): azimuth increases
     "y_el": "increase",  # y increasing (up on screen, FITS rows): elevation increases
     "rotation": 0.0,  # degrees: pixel offsets are turned by this (anticlockwise on screen) before the above
@@ -81,9 +87,19 @@ CALIBRATIONS = {
     # 姚安测站 40CM多波段望远镜 (observatory_sites telescope "yaoan-40cm", TELESCOP = YaoAn-01), calibrated on
     # field stars (Desktop\nir\JH: tle_check.py, radec_rates_1208.py): directions and scale 2026-12-06,
     # rotation 2026-12-08 from 35 star windows; 1.925″/px from star crossings (the header says 1.94).
-    "yaoan-40cm": {"x_az": "increase", "y_el": "decrease", "rotation": 0.342, "center_auto": True,
+    "yaoan-40cm": {"az_key": "AZIMUTH", "el_key": "ELEVATIO", "refraction": True,
+                   "x_az": "increase", "y_el": "decrease", "rotation": 0.342, "center_auto": True,
                    "center_x": 0.0, "center_y": 0.0, "scale_auto": False, "scale": 1.925},
+    # 洪河测站 40CM多波段望远镜 (TELESCOP = HongHe-01): the same telescope and camera model as YaoAn-01 (APERTURE 400,
+    # FOCALLEN 1594, Leadingoe FPA0640P15F). The 2026-12-11 frames (a parked telescope on geostationary targets) hold
+    # no field star to calibrate on, so it starts from YaoAn-01's values.
+    "honghe-40cm": {"az_key": "AZIMUTH", "el_key": "ELEVATIO", "refraction": True,
+                    "x_az": "increase", "y_el": "decrease", "rotation": 0.342, "center_auto": True,
+                    "center_x": 0.0, "center_y": 0.0, "scale_auto": False, "scale": 1.925},
 }
+# What the HUD says about a profile's values; only "已标定" ones count as calibrated.
+CALIBRATION_STATE = {"yaoan-40cm": "已标定", "honghe-40cm": "沿用姚安同型号的标定值，未单独标定"}
+GENERIC_STATE = "通用设置，未标定"
 PROFILES = (*CALIBRATIONS, GENERIC)
 
 
@@ -92,9 +108,8 @@ def profile_defaults(profile: str) -> dict:
 
 
 DEFAULTS = {
-    "az_key": "AZIMUTH", "el_key": "ELEVATIO",
     "profiles": {profile: profile_defaults(profile) for profile in PROFILES},
-    "refraction": True,  # the header's elevation is observed: remove refraction
+    # The atmosphere, for every telescope whose profile removes refraction.
     "pressure": 0.0,  # hPa; 0: standard atmosphere at the site's altitude
     "temperature": 10.0, "humidity": 50.0,  # °C, percent
     "wavelength": 0.0,  # µm; 0: from FILTER
@@ -330,8 +345,9 @@ def filter_wavelength(cards) -> tuple[float, str]:
     return DEFAULT_WAVELENGTH, "默认"
 
 
-def read_atmosphere(cards, settings, site: Site) -> Atmosphere | None:
-    if not settings["refraction"]:
+def read_atmosphere(cards, settings, site: Site, refraction: bool = True) -> Atmosphere | None:
+    """The atmosphere refraction is removed through; None when the telescope's elevation has none in it."""
+    if not refraction:
         return None
     if settings["pressure"] > 0:
         pressure, pressure_source = settings["pressure"], "设定"
@@ -399,7 +415,12 @@ class Pointing:
 
     @property
     def calibrated(self) -> bool:
-        return self.profile in CALIBRATIONS
+        """Whether the telescope's own values were measured (not borrowed, not generic)."""
+        return CALIBRATION_STATE.get(self.profile) == "已标定"
+
+    @property
+    def state(self) -> str:
+        return CALIBRATION_STATE.get(self.profile, GENERIC_STATE)
 
     def offset(self, x: float, y: float) -> tuple[float, float]:
         """Arcseconds from the boresight along increasing azimuth (great circle) and increasing elevation.
@@ -425,7 +446,9 @@ def read_pointing(cards, settings, *, sites=None, frame_time=None) -> Pointing |
     """
     if cards is None:
         return "无法读取头信息"
-    az_key, el_key = settings["az_key"], settings["el_key"]
+    profile, telescope = identify(cards, sites)
+    geometry = settings["profiles"][profile]
+    az_key, el_key = geometry["az_key"], geometry["el_key"]
     az, el = _number(cards.get(az_key)), _number(cards.get(el_key))
     if az is None:
         return f"头信息中没有方位角 {az_key}"
@@ -445,8 +468,6 @@ def read_pointing(cards, settings, *, sites=None, frame_time=None) -> Pointing |
     site = read_site(cards, sites)
     if isinstance(site, str):
         return site
-    profile, telescope = identify(cards, sites)
-    geometry = settings["profiles"][profile]
     pixel = read_scale(cards, geometry)
     if isinstance(pixel, str):
         return pixel
@@ -458,8 +479,8 @@ def read_pointing(cards, settings, *, sites=None, frame_time=None) -> Pointing |
     notes = tuple(note for note in (scale_note, found.note) if note)
     return Pointing(az % 360.0, el, cx, cy, sx, sy, -1 if geometry["x_az"] == "decrease" else 1,
                     1 if geometry["y_el"] == "increase" else -1, geometry["rotation"], found.t + shift, scale,
-                    found.source, site, read_atmosphere(cards, settings, site), int(width), int(height), scale_source,
-                    notes, profile, telescope)
+                    found.source, site, read_atmosphere(cards, settings, site, geometry["refraction"]), int(width),
+                    int(height), scale_source, notes, profile, telescope)
 
 
 # ------------------------------------------------------------- to equatorial
@@ -742,16 +763,12 @@ class AltAzRadec:
     def notes(self) -> list[str]:
         """``#`` lines for TXT exports that hold positions solved from the pointing (ASCII)."""
         s = self.settings
-        if s["refraction"]:
-            pressure = f"{s['pressure']:g} hPa" if s["pressure"] > 0 else "standard atmosphere at the site"
-            wavelength = f"{s['wavelength']:g} um" if s["wavelength"] > 0 else "by FILTER"
-            refract = (f"header elevation taken as observed, refraction removed ({pressure}, {s['temperature']:g} C, "
-                       f"{s['humidity']:g} %, {wavelength})")
-        else:
-            refract = "header elevation taken as refraction-free"
+        pressure = f"{s['pressure']:g} hPa" if s["pressure"] > 0 else "standard atmosphere at the site"
+        wavelength = f"{s['wavelength']:g} um" if s["wavelength"] > 0 else "by FILTER"
         lines = [
-            f"sky_source altaz: altaz_radec {VERSION}; header {s['az_key']}/{s['el_key']} at the boresight; "
-            f"altaz -> ICRS with astropy at mid-exposure from the header site; {refract}; "
+            f"sky_source altaz: altaz_radec {VERSION}; header pointing at the boresight; altaz -> ICRS with astropy "
+            f"at mid-exposure from the header site; refraction removed where the header elevation is observed "
+            f"({pressure}, {s['temperature']:g} C, {s['humidity']:g} %, {wavelength}); "
             "Earth orientation from the bundled IERS-A table",
         ]
         for profile in PROFILES:
@@ -764,12 +781,15 @@ class AltAzRadec:
                     alias = next(a for a in telescope.aliases if a.isascii())
                 except Exception:
                     alias = profile
-                who = f"TELESCOP {alias} (calibrated)"
+                state = "calibrated" if CALIBRATION_STATE.get(profile) == "已标定" else "YaoAn-01 values, not calibrated"
+                who = f"TELESCOP {alias} ({state})"
             centre = "image centre" if g["center_auto"] else f"FITS pixel ({g['center_x']:g}, {g['center_y']:g})"
             scale = "ANGRESX/ANGRESY" if g["scale_auto"] else f"{g['scale']:g} arcsec/px"
             x = "azimuth decreasing" if g["x_az"] == "decrease" else "azimuth increasing"
             y = "elevation increasing" if g["y_el"] == "increase" else "elevation decreasing"
-            lines.append(f"{who}: +x {x}, +y {y}, rotation {g['rotation']:g} deg, scale {scale}, boresight {centre}")
+            refract = "observed (refraction removed)" if g["refraction"] else "refraction-free"
+            lines.append(f"{who}: {g['az_key']}/{g['el_key']} {refract}; +x {x}, +y {y}, rotation {g['rotation']:g} deg, "
+                         f"scale {scale}, boresight {centre}")
         return lines
 
     def _notify_trackers(self) -> None:
@@ -921,8 +941,7 @@ class AltAzRadec:
     def pointing_rows(self, pointing: Pointing) -> list[tuple[str, str]]:
         sx, sy = pointing.sx, pointing.sy
         scale = f"{sx:.4g}″/px" if sx == sy else f"{sx:.4g} × {sy:.4g}″/px"
-        state = "已标定" if pointing.calibrated else "通用设置，未标定"
-        rows = [("望远镜", f"{pointing.telescope} · {state}"),
+        rows = [("望远镜", f"{pointing.telescope} · {pointing.state}"),
                 ("指向", f"{pointing.az:.5f}° / {pointing.el:.5f}°"),
                 ("方向", orientation_text(self.settings["profiles"][pointing.profile])),
                 ("比例", f"{scale} · {pointing.scale_source}"),
@@ -1006,8 +1025,7 @@ class AltAzRadec:
         if isinstance(centre, str):
             return f"本帧无法解算：{centre}", False
         pointing, ra, dec, _ = centre
-        state = "已标定，用它自己的设置" if pointing.calibrated else "未标定，用通用设置"
-        return (f"本帧：{pointing.telescope}（{state}）。"
+        return (f"本帧：{pointing.telescope}（{pointing.state}）。"
                 f"指向 方位 {pointing.az:.5f}° 高度 {pointing.el:.5f}°，视场中心 {format_ra(ra)} {format_dec(dec)}"
                 f"（{clock_text(pointing.t, pointing.scale)}，{pointing.time_source}；站址 {pointing.site.source}；"
                 f"比例 {pointing.scale_source}）"), True
@@ -1028,7 +1046,7 @@ class SettingsPanel(QDialog):
         self.setModal(False)
         root = QVBoxLayout(self)
 
-        box = QGroupBox("望远镜（方向、旋转、光轴和比例按望远镜分别保存，按帧头 TELESCOP 识别）", self)
+        box = QGroupBox("望远镜（指向关键字、折射、方向、光轴和比例按望远镜分别保存，按帧头 TELESCOP 识别）", self)
         form = QFormLayout(box)
         self.profile_combo = self._combo([(profile, profile_label(profile, plugin.sites)) for profile in PROFILES])
         self.profile_combo.setToolTip("已标定的望远镜用它自己的设置；其他望远镜用通用设置。打开面板或翻到另一台望远镜的图像时，"
@@ -1063,7 +1081,7 @@ class SettingsPanel(QDialog):
         scale.addWidget(self.scale_spin)
         self.az_edit = QLineEdit(self)
         self.el_edit = QLineEdit(self)
-        for edit, default in ((self.az_edit, DEFAULTS["az_key"]), (self.el_edit, DEFAULTS["el_key"])):
+        for edit, default in ((self.az_edit, GENERIC_GEOMETRY["az_key"]), (self.el_edit, GENERIC_GEOMETRY["el_key"])):
             edit.setPlaceholderText(default)
             edit.setMaxLength(70)
         keys = QHBoxLayout()
@@ -1071,17 +1089,19 @@ class SettingsPanel(QDialog):
         keys.addWidget(self.az_edit)
         keys.addWidget(QLabel("高度角", self))
         keys.addWidget(self.el_edit)
+        for edit in (self.az_edit, self.el_edit):
+            edit.setToolTip("例如 40CM多波段望远镜为 AZIMUTH/ELEVATIO，ASCOM 软件写的是 OBJCTAZ/OBJCTALT")
+        self.refraction_check = QCheckBox("帧头高度角含大气折射（观测高度角），换算时扣除", self)
+        self.refraction_check.setToolTip("40CM多波段望远镜的帧头写观测高度角，须勾选；ASCOM 的 OBJCTALT 是不含折射的几何高度角，"
+                                         "应取消勾选")
+        form.addRow("关键字", keys)
+        form.addRow("折射", self.refraction_check)
         form.addRow("光轴", center)
         form.addRow("比例", scale)
         root.addWidget(box)
 
-        box = QGroupBox("帧头指向关键字（所有望远镜）", self)
-        QFormLayout(box).addRow("关键字", keys)
-        root.addWidget(box)
-
-        box = QGroupBox("大气折射", self)
+        box = QGroupBox("大气参数（所有望远镜，用于扣除折射）", self)
         form = QFormLayout(box)
-        self.refraction_check = QCheckBox("帧头高度角含大气折射（观测高度角），换算时扣除", self)
         self.pressure_spin = self._spin(*RANGES["pressure"], 1, " hPa", 1.0)
         self.pressure_spin.setSpecialValueText("按海拔估算")
         self.temperature_spin = self._spin(*RANGES["temperature"], 1, " °C", 1.0)
@@ -1093,7 +1113,6 @@ class SettingsPanel(QDialog):
                             ("湿度", self.humidity_spin), ("波长", self.wavelength_spin)):
             weather.addWidget(QLabel(label, self))
             weather.addWidget(spin)
-        form.addRow(self.refraction_check)
         form.addRow(weather)
         root.addWidget(box)
 
@@ -1112,7 +1131,8 @@ class SettingsPanel(QDialog):
 
         buttons = QHBoxLayout()
         self.reset_profile_button = QPushButton("恢复此望远镜默认", self)
-        self.reset_profile_button.setToolTip("所选望远镜的方向、旋转、光轴和比例恢复为它的标定值（通用设置恢复为默认值）")
+        self.reset_profile_button.setToolTip("所选望远镜的关键字、折射、方向、旋转、光轴和比例恢复为它的默认值"
+                                             "（姚安：标定值；洪河：沿用姚安的标定值；其他：通用设置）")
         self.reset_button = QPushButton("全部恢复默认", self)
         self.copy_button = QPushButton("复制本帧结果", self)
         self.close_button = QPushButton("关闭", self)
@@ -1167,14 +1187,16 @@ class SettingsPanel(QDialog):
             return
         self.plugin.update_settings({
             "profiles": {self.profile(): {
+                "az_key": self.az_edit.text() or GENERIC_GEOMETRY["az_key"],
+                "el_key": self.el_edit.text() or GENERIC_GEOMETRY["el_key"],
+                "refraction": self.refraction_check.isChecked(),
                 "x_az": self.x_combo.currentData(), "y_el": self.y_combo.currentData(),
                 "rotation": self.rotation_spin.value(),
                 "center_auto": self.center_check.isChecked(), "center_x": self.cx_spin.value(),
                 "center_y": self.cy_spin.value(),
                 "scale_auto": self.scale_check.isChecked(), "scale": self.scale_spin.value(),
             }},
-            "az_key": self.az_edit.text() or DEFAULTS["az_key"], "el_key": self.el_edit.text() or DEFAULTS["el_key"],
-            "refraction": self.refraction_check.isChecked(), "pressure": self.pressure_spin.value(),
+            "pressure": self.pressure_spin.value(),
             "temperature": self.temperature_spin.value(), "humidity": self.humidity_spin.value(),
             "wavelength": self.wavelength_spin.value(),
             "link_sep": self.link_check.isChecked(), "hud": self.hud_check.isChecked(),
@@ -1205,17 +1227,15 @@ class SettingsPanel(QDialog):
                 if not spin.hasFocus():
                     spin.setValue(value)
             for check, value in ((self.center_check, g["center_auto"]), (self.scale_check, g["scale_auto"]),
-                                 (self.refraction_check, s["refraction"]), (self.link_check, s["link_sep"]),
+                                 (self.refraction_check, g["refraction"]), (self.link_check, s["link_sep"]),
                                  (self.hud_check, s["hud"])):
                 check.setChecked(value)
             for edit, key in ((self.az_edit, "az_key"), (self.el_edit, "el_key")):
                 if not edit.hasFocus():
-                    edit.setText(s[key])
+                    edit.setText(g[key])
             for spin in (self.cx_spin, self.cy_spin):
                 spin.setEnabled(not g["center_auto"])
             self.scale_spin.setEnabled(not g["scale_auto"])
-            for spin in (self.pressure_spin, self.temperature_spin, self.humidity_spin, self.wavelength_spin):
-                spin.setEnabled(s["refraction"])
             text, ok = self.plugin.frame_summary()
             self.status_label.setText(text)
             self.status_label.setStyleSheet("color: #888888;" if ok else "color: #e0a040;")
@@ -1267,9 +1287,11 @@ def register(context):
     try:
         sites = context.service("observatory_sites")
     except LookupError as exc:
-        raise RuntimeError("需要观测站站址插件 observatory_sites 1.1.0 或更新") from exc
-    if not callable(getattr(sites, "get_telescope", None)):
-        raise RuntimeError("需要观测站站址插件 observatory_sites 1.1.0 或更新")
+        raise RuntimeError("需要观测站站址插件 observatory_sites 1.2.0 或更新") from exc
+    try:
+        sites.get_telescope("HongHe-01")
+    except (AttributeError, KeyError) as exc:
+        raise RuntimeError("需要观测站站址插件 observatory_sites 1.2.0 或更新") from exc
     plugin = AltAzRadec(context, centroid, m, sites)
     context.provide("altaz_radec", plugin)
     return plugin

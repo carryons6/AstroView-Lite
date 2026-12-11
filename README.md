@@ -164,12 +164,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
   - **新窗口**　叠加完成后，结果写入系统临时文件夹 `AstroViewLite-stack`（超过一天的旧文件在启动时清除），并另开一个软件窗口显示，带全部插件，可以继续测量；关闭任一窗口不影响另一个。文件名取面板中的“名称”，默认为 `stack_第一帧文件名_帧数`。
   - **导出**　“导出 FITS…”默认保存到原图所在文件夹，文件名取“名称”。结果为 32 位浮点，头信息以第一帧为模板，`NCOMBINE` 为帧数，`STACKMTD` 为方法（截断平均另有 `STACKSIG`），`DATE-OBS`/`DATE-BEG` 为第一帧曝光开始，`DATE-END` 为最后一帧曝光结束，`DATE-AVG` 为各帧曝光中点的平均，`EXPTIME` 为平均曝光时长，`EXPTOTAL` 为总曝光时长，`HISTORY` 列出每个源文件；`DATE-MOD`、`TIME-OBS` 等与叠加图不符的关键字去掉。
 
-- `altaz_radec`（地平式赤经赤纬，需要 `moving_target` 1.5.0、`sep_centroid` 1.5.0、`observatory_sites` 1.1.0 及主程序 0.3.0 或更新；图上的坐标标注需要主程序 0.3.2）：用帧头记录的地平式指向（方位角、高度角）解算目标的赤经赤纬，适合姚安 `YaoAn-01` 这类没有天球 WCS 的地平式望远镜图像。只适用于 FITS 图像。
+- `altaz_radec`（地平式赤经赤纬，需要 `moving_target` 1.5.0、`sep_centroid` 1.5.0、`observatory_sites` 1.2.0 及主程序 0.3.0 或更新；图上的坐标标注需要主程序 0.3.2）：用帧头记录的地平式指向（方位角、高度角）解算目标的赤经赤纬，适合姚安 `YaoAn-01` 这类没有天球 WCS 的地平式望远镜图像。只适用于 FITS 图像。
   - **解算**　按 `D` 后单击目标，用 SEP 窗口质心定位（找不到源时用单击位置，并提示原因）。帧头的 `AZIMUTH`、`ELEVATIO` 当作图像中心（光轴）的指向；目标相对光轴的像素偏移经相机旋转、乘以像素比例，得到方位、高度方向的偏移，在指向处的切平面上换算成目标的方位角和高度角。再按站址（帧头 `LONGITUD`/`LATITUDE`/`ALTITUDE`，缺少时按 `TELESCOP` 查观测站目录）和曝光中点（与 `moving_target` 相同，`DATE-MOD = MIDDLE` 时 `DATE-OBS` 即中点）用 Astropy 换算为 ICRS 赤经赤纬，与星表和底片定标的 WCS 同一参考系。
-  - **按望远镜区分**　图像方向、旋转、光轴和像素比例属于望远镜，按帧头 `TELESCOP` 在 `observatory_sites` 的望远镜目录中识别（1.1.0）。
+  - **按望远镜区分**　指向关键字、帧头高度角是否含折射、图像方向、旋转、光轴和像素比例都属于望远镜，按帧头 `TELESCOP` 在 `observatory_sites` 的望远镜目录中识别（1.1.0；关键字和折射 1.2.0）。
     - 姚安测站的 40CM多波段望远镜（`TELESCOP = YaoAn-01`）用它自己的恒星标定值（见下）。
-    - 其他望远镜（目录中没有，或没有 `TELESCOP`）一律用“通用设置”：x 增大方位角增大，y 增大高度角增大，不旋转，比例取帧头 `ANGRESX`/`ANGRESY`。这组设置未经标定，HUD 的“望远镜”一行写明“通用设置，未标定”。
-    - 设置面板顶部选择要修改的望远镜，打开面板或翻到另一台望远镜的图像时自动选中本帧所用的一项。两组设置分别保存，互不影响；“恢复此望远镜默认”只恢复所选的一组。帧头指向关键字、大气折射和 Q 联动对所有望远镜通用。
+    - 洪河测站的 40CM多波段望远镜（`TELESCOP = HongHe-01`，1.2.0）与姚安是同型望远镜和同型相机（口径 400 mm、焦距 1594 mm、Leadingoe FPA0640P15F），有自己的一组设置，暂沿用姚安的标定值。HUD 写明“沿用姚安同型号的标定值，未单独标定”。2026-12-11 的 `OBJ1`、`OBJ2` 是望远镜停在地球同步卫星上的序列，视场中没有恒星可供标定；以后有恒星扫过的序列（例如跟踪低轨卫星时）可按姚安的方法单独标定。
+    - 其他望远镜（目录中没有，或没有 `TELESCOP`）一律用“通用设置”：关键字 `AZIMUTH`/`ELEVATIO`、高度角含折射、x 增大方位角增大、y 增大高度角增大、不旋转、比例取帧头 `ANGRESX`/`ANGRESY`（没有时用 `XPIXSZ`/`FOCALLEN`）。这组设置未经标定，HUD 写明“通用设置，未标定”。例如 ASCOM 软件写的 `OBJCTAZ`/`OBJCTALT`（几何高度角，不含折射）：在通用设置中填这两个关键字并取消“折射”即可解算；用 `Desktop\nir\26-11-11\geo-600` 的 QHY600 帧检验，视场中心与帧头 `OBJCTRA`/`OBJCTDEC` 相差 42″（这两个关键字只精确到 1 s 和 1″）。
+    - 设置面板顶部选择要修改的望远镜，打开面板或翻到另一台望远镜的图像时自动选中本帧所用的一项。各组设置分别保存，互不影响；“恢复此望远镜默认”只恢复所选的一组。大气参数（气压、温度、湿度、波长）和 Q 联动对所有望远镜通用。
   - **40CM多波段望远镜的标定**　来自 `Desktop\nir\JH` 中用视场恒星标定的结果（12-06 标定方向和比例，12-08 用 35 个恒星窗口的漂移测得旋转）：
     - x 增大（向右）方位角增大，y 增大（向上，FITS 行号向上）高度角减小。
     - 探测器轴相对方位、高度轴旋转 +0.342°：像素偏移先按此角度旋转（屏幕上逆时针为正，x′ = cos θ·dx − sin θ·dy，y′ = sin θ·dx + cos θ·dy），再换算为方位、高度偏移。
@@ -186,8 +187,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\register_windows.ps1
     - 指向快速变化的过境（`1207/J/OBJ1`，方位每秒变 0.55°，用前 40 帧外推其余 14 帧）：天球坐标的直线变速（大圆上匀加速）15.5 px，优于像素坐标最好的直线匀速 32 px；天球坐标的直线匀速为 162 px，因为 3° 长的弧段上角速度在变。这类序列可选天球坐标和“直线变速”（或“自动”，位置多时由 BIC 选择）。面板默认仍为像素坐标。
     - 为 1193 帧的 `1206/J/OBJ3` 生成全部 WCS 用时 0.5 s。
 
-- `observatory_sites`（观测站站址）：为其他插件提供只读站址目录。姚安测站的经度 101.18167°E、纬度 25.52694°N、海拔 2015 m 来自 `D:\JHGI` 中 `YaoAn-01` FITS 头的 `LONGITUD`、`LATITUDE` 和 `ALTITUDE`。1.1.0 起还列出各站的望远镜：姚安测站的 40CM多波段望远镜（`TELESCOP = YaoAn-01`，口径 400 mm、焦距 1594 mm），`altaz_radec` 据此只对这台望远镜使用它的标定值。
-- `hud_manager`（HUD 管理，需要主程序 0.3.1 或更新）：将所有在 `plugin.json` 中声明了 `"hud"` 的插件（当前包括 `sep_hud` 1.1.0、`moving_target` 1.5.0 与 `altaz_radec` 1.1.0，以及任何新开发的 HUD 插件；`multi_target` 共用“移动目标 HUD”这一项）集中收纳进右键菜单的 **HUD 管理** 子菜单。各插件原有的 HUD 开关项会从一级右键菜单收纳到该子菜单内，同时保留原有快捷键（如 `W`）并在“插件快捷键…”和 `F1` 帮助中照常显示；非 HUD 操作（如“SEP 参数…”、“标记移动目标”、“移动目标面板…”）仍留在一级右键菜单。子菜单提供逐项勾选、**全部显示**、**全部隐藏**，以及 **暂收全部 HUD**（默认 `Shift+W`，临时收起画布上所有 HUD 而不改动各项勾选状态；再次按 `Shift+W` 恢复，或在暂收时新开某项 HUD 自动展开）。
+- `observatory_sites`（观测站站址）：为其他插件提供只读站址目录。姚安测站的经度 101.18167°E、纬度 25.52694°N、海拔 2015 m 来自 `D:\JHGI` 中 `YaoAn-01` FITS 头的 `LONGITUD`、`LATITUDE` 和 `ALTITUDE`。1.1.0 起还列出各站的望远镜：姚安测站的 40CM多波段望远镜（`TELESCOP = YaoAn-01`，口径 400 mm、焦距 1594 mm），`altaz_radec` 据此只对这台望远镜使用它的标定值。1.2.0 新增洪河测站（黑龙江洪河，经度 133.50417°E、纬度 47.58472°N、海拔 59 m，来自 `D:\40CM MBT\HONGHE\20261211` 中 `HongHe-01` FITS 头的 `LONGITUD`、`LATITUDE` 和 `ALTITUDE`）及其 40CM多波段望远镜（`TELESCOP = HongHe-01`）。
+- `hud_manager`（HUD 管理，需要主程序 0.3.1 或更新）：将所有在 `plugin.json` 中声明了 `"hud"` 的插件（当前包括 `sep_hud` 1.1.0、`moving_target` 1.5.0 与 `altaz_radec` 1.2.0，以及任何新开发的 HUD 插件；`multi_target` 共用“移动目标 HUD”这一项）集中收纳进右键菜单的 **HUD 管理** 子菜单。各插件原有的 HUD 开关项会从一级右键菜单收纳到该子菜单内，同时保留原有快捷键（如 `W`）并在“插件快捷键…”和 `F1` 帮助中照常显示；非 HUD 操作（如“SEP 参数…”、“标记移动目标”、“移动目标面板…”）仍留在一级右键菜单。子菜单提供逐项勾选、**全部显示**、**全部隐藏**，以及 **暂收全部 HUD**（默认 `Shift+W`，临时收起画布上所有 HUD 而不改动各项勾选状态；再次按 `Shift+W` 恢复，或在暂收时新开某项 HUD 自动展开）。
 
 插件的快捷键可以在右键菜单“插件快捷键…”中更改或清除，下次启动仍然有效。
 
@@ -205,7 +206,7 @@ longitude_deg, latitude_deg, altitude_m = site.longitude_deg, site.latitude_deg,
 
 `catalog.list_sites()` 返回所有站址。`get()` 支持站址 ID、站名和别名，例如 `YaoAn-01` 或 `姚安测站`，查不到时抛出 `KeyError`。经纬度以度为单位，向东和向北为正，海拔按 FITS 头原值以米为单位。
 
-1.1.0 起，`catalog.get_telescope(名称)` 按望远镜 ID、名称或别名（包括帧头的 `TELESCOP`，例如 `YaoAn-01`，不区分大小写）查找望远镜，查不到时抛出 `KeyError`；`catalog.list_telescopes()` 返回所有望远镜，`catalog.site_of(望远镜)` 返回它所在的站址。望远镜有 `id`、`name`、`site_id`、`aliases`、`aperture_mm` 和 `focal_length_mm`。
+1.1.0 起，`catalog.get_telescope(名称)` 按望远镜 ID 或别名（包括帧头的 `TELESCOP`，例如 `YaoAn-01`、`HongHe-01`，不区分大小写）查找望远镜（两台望远镜都叫“40CM多波段望远镜”，名称不能用来查找），查不到时抛出 `KeyError`；`catalog.list_telescopes()` 返回所有望远镜，`catalog.site_of(望远镜)` 返回它所在的站址。望远镜有 `id`、`name`、`site_id`、`aliases`、`aperture_mm` 和 `focal_length_mm`。
 
 ## 测试与打包
 

@@ -138,7 +138,7 @@ class PointingTests(unittest.TestCase):
         moved = pointing(yaoan(center_auto=False, center_x=100.0, center_y=50.0, scale_auto=False, scale=2.5))
         self.assertEqual((moved.cx, moved.cy, moved.sx, moved.sy, moved.scale_source), (99.0, 49.0, 2.5, 2.5, "设定"))
         np.testing.assert_allclose(moved.horizontal(99.0, 49.0), (moved.az, moved.el), rtol=0, atol=1e-12)
-        self.assertIsNone(pointing({"refraction": False}).atmosphere)
+        self.assertIsNone(pointing(yaoan(refraction=False)).atmosphere)
         fixed = pointing({"pressure": 700.0, "wavelength": 0.6})
         self.assertEqual((fixed.atmosphere.pressure, fixed.atmosphere.wavelength), (700.0, 0.6))
 
@@ -164,8 +164,8 @@ class PointingTests(unittest.TestCase):
         self.assertIn("超出", pointing(ELEVATIO=95.0))
         self.assertIn("曝光时刻", pointing(**{"DATE-OBS": None}))
         self.assertIn("NAXIS1", pointing(NAXIS1=None))
-        self.assertIn("AZ", pointing({"az_key": "az", "el_key": "ALT"}))  # keys are upper-cased
-        renamed = pointing({"az_key": "TELAZ", "el_key": "TELALT"}, TELAZ=10.0, TELALT=60.0)
+        self.assertIn("AZ", pointing(yaoan(az_key="az", el_key="ALT")))  # keys are upper-cased
+        renamed = pointing(yaoan(az_key="TELAZ", el_key="TELALT"), TELAZ=10.0, TELALT=60.0)
         self.assertEqual((renamed.az, renamed.el), (10.0, 60.0))
         self.assertEqual(pointing(TIMESYS="TT").scale, "tt")
         gps = pointing(TIMESYS="GPS")
@@ -175,17 +175,18 @@ class PointingTests(unittest.TestCase):
 
     def test_settings_are_checked(self):
         checked = az.check_settings({"profiles": {"yaoan-40cm": {"x_az": "sideways", "rotation": 400.0, "scale": -1,
-                                                                 "y_el": "increase", "other": 1},
+                                                                 "y_el": "increase", "other": 1, "az_key": " telaz ",
+                                                                 "refraction": "yes"},
                                                   "generic": "broken", "unknown": {"rotation": 1.0}},
-                                     "az_key": " telaz ", "refraction": "yes", "humidity": 70,
+                                     "az_key": "OBJCTAZ", "refraction": False, "humidity": 70,
                                      "pressure": float("nan"), "other": 1, "x_az": "decrease"})
         own = checked["profiles"]["yaoan-40cm"]
         self.assertEqual((own["x_az"], own["y_el"], own["rotation"], own["scale"]), ("increase", "increase", 0.342, 1.925))
+        self.assertEqual((own["az_key"], own["el_key"], own["refraction"]), ("TELAZ", "ELEVATIO", True))
         self.assertEqual(checked["profiles"]["generic"], az.GENERIC_GEOMETRY)
-        self.assertEqual(set(checked["profiles"]), {"yaoan-40cm", "generic"})
-        self.assertEqual((checked["az_key"], checked["refraction"], checked["humidity"]), ("TELAZ", True, 70.0))
-        self.assertEqual(checked["pressure"], 0.0)
-        self.assertFalse({"other", "x_az"} & set(checked))
+        self.assertEqual(set(checked["profiles"]), {"yaoan-40cm", "honghe-40cm", "generic"})
+        self.assertEqual((checked["humidity"], checked["pressure"]), (70.0, 0.0))
+        self.assertFalse({"other", "x_az", "az_key", "refraction"} & set(checked))  # per telescope since 1.2.0
         self.assertEqual(az.check_settings("broken"), az.DEFAULTS)
         self.assertEqual(az.orientation_text(az.CALIBRATIONS["yaoan-40cm"]), "x→方位增 · y→高度减 · 旋转 0.342°")
         self.assertEqual(az.orientation_text(az.GENERIC_GEOMETRY), "x→方位增 · y→高度增 · 旋转 0°")
@@ -198,9 +199,11 @@ class PointingTests(unittest.TestCase):
         self.assertIs(SITES.get_telescope(" yaoan-01 "), telescope)
         with self.assertRaises(KeyError):
             SITES.get_telescope("Other-01")
-        for name in ("YaoAn-01", " yaoan-01 ", "40CM多波段望远镜"):
+        for name in ("YaoAn-01", " yaoan-01 ", "yaoan-40cm"):
             with self.subTest(name=name):
                 self.assertEqual(pointing(TELESCOP=name).profile, "yaoan-40cm")
+        with self.assertRaises(KeyError):  # both 40 cm telescopes share the name: it identifies neither
+            SITES.get_telescope("40CM多波段望远镜")
         # Any other telescope: the generic profile, x along azimuth up, y along elevation up, header scale.
         other = pointing(TELESCOP="Other-01")
         self.assertEqual((other.profile, other.calibrated, other.telescope),
@@ -214,6 +217,64 @@ class PointingTests(unittest.TestCase):
         settings = {"profiles": {"generic": {"rotation": 5.0}}}
         self.assertEqual((pointing(settings).rotation, pointing(settings, TELESCOP="Other-01").rotation), (0.342, 5.0))
         self.assertEqual(az.profile_label("yaoan-40cm", SITES), "40CM多波段望远镜（姚安测站，TELESCOP=YaoAn-01）")
+        self.assertEqual(az.profile_label("honghe-40cm", SITES), "40CM多波段望远镜（洪河测站，TELESCOP=HongHe-01）")
+        self.assertEqual(pointing().state, "已标定")
+
+    def test_the_honghe_station_and_its_40cm_telescope(self):
+        """洪河测站 (TELESCOP = HongHe-01): the header of D:\\40CM MBT\\HONGHE\\20261211\\OBJ1's first frame."""
+        honghe = dict(NAXIS1=640, NAXIS2=512, LONGITUD=133.50417, LATITUDE=47.58472, ALTITUDE=59.0, AZIMUTH=146.09457,
+                      ELEVATIO=29.69839, ROTATOR=0, ROTAMODE="OFF", **{"DATE-OBS": "2026-12-11T06:57:45.904"},
+                      **{"DATE-MOD": "MIDDLE"}, TIMESYS="UTC", EXPTIME=0.008, ORIGIN="HongHe", TELESCOP="HongHe-01",
+                      FOCALLEN=1594, APERTURE=400, INSTRUME="Leadingoe", FILTER="J", ANGRESX=1.94, ANGRESY=1.94)
+        site = SITES.get("洪河测站")
+        self.assertEqual((site.id, site.longitude_deg, site.latitude_deg, site.altitude_m),
+                         ("honghe", 133.50417, 47.58472, 59.0))
+        for name in ("HongHe", "HongHe-01", "洪河", "honghe"):
+            self.assertIs(SITES.get(name), site)
+        telescope = SITES.get_telescope("HongHe-01")
+        self.assertEqual((telescope.id, telescope.name, telescope.aperture_mm, telescope.focal_length_mm),
+                         ("honghe-40cm", "40CM多波段望远镜", 400.0, 1594.0))
+        self.assertIs(SITES.site_of(telescope), site)
+        self.assertEqual([t.id for t in SITES.list_telescopes()], ["yaoan-40cm", "honghe-40cm"])
+        p = az.read_pointing(mt.Cards(honghe), az.check_settings({}), sites=SITES, frame_time=mt.auto_time)
+        self.assertEqual((p.profile, p.telescope, p.calibrated, p.state),
+                         ("honghe-40cm", "40CM多波段望远镜（洪河测站）", False, "沿用姚安同型号的标定值，未单独标定"))
+        self.assertEqual((p.x_sign, p.y_sign, p.rotation, p.sx), (1, -1, 0.342, 1.925))  # YaoAn-01's values
+        self.assertEqual((p.site.lon, p.site.lat, p.site.height), (133.50417, 47.58472, 59.0))
+        self.assertAlmostEqual(p.atmosphere.pressure, 1006.2, delta=0.5)  # standard atmosphere at 59 m
+        # Without site keywords, the catalogue gives the station; the profile is its own.
+        bare = {k: v for k, v in honghe.items() if k not in ("LONGITUD", "LATITUDE", "ALTITUDE")}
+        q = az.read_pointing(mt.Cards(bare), az.check_settings({}), sites=SITES, frame_time=mt.auto_time)
+        self.assertEqual((q.site.lon, q.site.lat, q.site.height), (133.50417, 47.58472, 59.0))
+        self.assertIn("洪河测站", q.site.source)
+        settings = az.check_settings({"profiles": {"honghe-40cm": {"rotation": 1.5}}})
+        own = az.read_pointing(mt.Cards(honghe), settings, sites=SITES, frame_time=mt.auto_time)
+        self.assertEqual((own.rotation, pointing(settings).rotation), (1.5, 0.342))
+        ra, dec, status = az.equatorial([p], [p.az], [p.el])
+        self.assertTrue(math.isfinite(ra[0]) and math.isfinite(dec[0]))
+        self.assertEqual(status[0], az.IERS_PREDICTED)
+
+    def test_an_ascom_telescope_through_the_generic_profile(self):
+        """Another telescope (Desktop\\nir\\26-11-11\\geo-600, QHY600 behind 5.6 m focal length): no TELESCOP,
+        ASCOM keywords, an altitude without refraction. Its own OBJCTRA/OBJCTDEC check the field centre."""
+        from astropy.coordinates import SkyCoord
+        import astropy.units as u
+        ascom = mt.Cards({"NAXIS1": 4800, "NAXIS2": 3211, "TELESCOP": "", "INSTRUME": "QHYCCD-Cameras-Capture",
+                          "DATE-OBS": "2026-11-11T15:12:07", "EXPTIME": 2.0, "OBJCTAZ": "126.4788",
+                          "OBJCTALT": " 29.1518", "OBJCTRA": "03 49 06", "OBJCTDEC": "-05 56 08",
+                          "SITELONG": "93 53 10", "SITELAT": "38 35 19", "FOCALLEN": 5600.0, "XPIXSZ": 7.52})
+        self.assertEqual(az.read_pointing(ascom, az.check_settings({}), sites=SITES, frame_time=mt.auto_time),
+                         "头信息中没有方位角 AZIMUTH")  # until the generic profile names its keywords
+        settings = az.check_settings({"profiles": {"generic": {"az_key": "OBJCTAZ", "el_key": "OBJCTALT",
+                                                               "refraction": False}}})
+        p = az.read_pointing(ascom, settings, sites=SITES, frame_time=mt.auto_time)
+        self.assertEqual((p.profile, p.telescope, p.atmosphere), ("generic", "未登记的望远镜（无 TELESCOP）", None))
+        self.assertAlmostEqual(p.sx, 0.277, places=3)  # XPIXSZ / FOCALLEN
+        self.assertAlmostEqual(p.site.lon, 93.886111, places=5)
+        ra, dec, _ = az.equatorial([p], [p.az], [p.el])
+        header = SkyCoord("03 49 06", "-05 56 08", unit=(u.hourangle, u.deg))
+        self.assertLess(az.separation(ra[0], dec[0], header.ra.deg, header.dec.deg), 60)  # rounding of the keywords
+        self.assertEqual(pointing(settings).az, 134.86404)  # the 40 cm telescope still reads AZIMUTH
         self.assertEqual(az.profile_label("generic", SITES), "其他望远镜（通用设置，未标定）")
 
     def test_sexagesimal(self):
@@ -227,14 +288,14 @@ class ConversionTests(unittest.TestCase):
 
     def test_inverts_astropy_with_and_without_refraction(self):
         star = (316.87261, -16.32529)  # near the YaoAn OBJ21 field
-        for settings in ({}, {"refraction": False}):
+        for settings in ({}, yaoan(refraction=False)):
             p = pointing(settings)
             seen = altaz_of(p, *star)
             ra, dec, status = az.equatorial([p], [seen[0]], [seen[1]])
             self.assertLess(az.separation(ra[0], dec[0], *star), 1e-3, settings)
             self.assertEqual(status[0], az.IERS_PREDICTED)
         # The header's elevation is observed: removing refraction moves the result by about a minute of arc.
-        refracted, plain = pointing(), pointing({"refraction": False})
+        refracted, plain = pointing(), pointing(yaoan(refraction=False))
         first = az.equatorial([refracted], [refracted.az], [refracted.el])
         second = az.equatorial([plain], [plain.az], [plain.el])
         moved = az.separation(first[0][0], first[1][0], second[0][0], second[1][0])
@@ -486,7 +547,7 @@ class WindowTests(unittest.TestCase):
         self.assertIn(f"# sky_source altaz: altaz_radec {az.VERSION}", txt)
         # The alt-az settings change: the positions placed from the pointing follow, the WCS frame does not.
         before = {path: (p.lon, p.lat) for path, p in self.tracker.positions.items()}
-        self.plugin.update_settings({"refraction": False})
+        self.plugin.update_settings(yaoan(refraction=False))
         self.plugin._notify_trackers()
         moved = {path for path, p in self.tracker.positions.items() if (p.lon, p.lat) != before[path]}
         self.assertEqual(moved, set(self.frames[:5]))
