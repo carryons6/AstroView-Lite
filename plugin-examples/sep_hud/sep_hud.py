@@ -281,6 +281,9 @@ def format_hud_rows(params: dict[str, Any], specs: list[Any], measurement: Any, 
         f"{_fmt_num(getattr(measurement, 'flux', None))} / {_fmt_snr(getattr(measurement, 'snr', None))}",
     ))
 
+    flags = getattr(measurement, "aperture_flags", None)
+    if flags:
+        rows.append(("测光注意", f"{'孔径截断' if flags & 16 else '孔径异常'} · SEP 标志 {flags}"))
     converged = getattr(measurement, "winpos_converged", None)
     status = "已收敛" if converged else ("未收敛（回退）" if converged is False else "—")
     elapsed = getattr(measurement, "elapsed_ms", None)
@@ -626,6 +629,8 @@ class SepHudController:
         if callable(getattr(api, "subscribe_picks", None)):
             self._unsubscribes.append(api.subscribe_picks(self._on_pick))
         context.on_frame_changed(self.refresh_hud)
+        if hasattr(context, "on_disable"):
+            context.on_disable(self.cleanup)
 
         parent = context.dialog_parent()
         if parent is not None and hasattr(parent, "destroyed"):

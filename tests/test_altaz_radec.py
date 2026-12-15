@@ -4,6 +4,7 @@ import dataclasses
 from datetime import datetime, timedelta
 import importlib.util
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -478,6 +479,45 @@ class WindowTests(unittest.TestCase):
         self.plugin.hud_action.trigger()
         self.assertFalse(self.plugin.hud_action.isChecked())
         self.assertIsNone(self.canvas.hud("altaz_radec"))
+
+    def test_rewritten_frame_invalidates_pixels_marks_and_solutions_not_a_render(self):
+        path = self.frames[0]
+        self.open(path)
+        x, y, *_ = self.truth[path]
+        self.host.get("sep_centroid").actions[0].trigger()
+        self.click(x, y)
+        old = self.plugin.current()
+        old_centre = self.plugin.centre(self.host.frame_view())
+        self.assertIsNotNone(old)
+        self.assertTrue(self.canvas.overlay("sep_centroid"))
+        multi = self.host.service("multi_target")
+        multi.mark(x, y, new=True)
+        self.assertIn(path, multi.active.positions)
+        calls = []
+        self.host.on_frame_changed(self.host.get("altaz_radec"), lambda: calls.append(self.window.frame.path))
+        self.window.act_invert.trigger()
+        self.assertTrue(wait_for(self.window.frameChanged))
+        self.assertFalse(calls)
+        self.assertIs(self.plugin.current(), old)
+        self.go(self.frames[1])
+        self.go(path)
+        self.assertIs(self.plugin.current(), old)
+        stamp = path.stat().st_mtime_ns
+        with fits.open(path, mode="update", memmap=False) as hdus:
+            hdus[0].header["AZIMUTH"] += 1
+            hdus[0].data[:] = 42
+        os.utime(path, ns=(stamp + 2_000_000_000,) * 2)
+        calls.clear()
+        self.window.reload()
+        self.assertTrue(wait_for(self.window.frameChanged))
+        self.assertTrue(np.all(self.window.frame.data == 42))
+        self.assertEqual(calls, [path])
+        self.assertIsNone(self.plugin.current())
+        self.assertIsNone(self.tracker.centroid.last())
+        self.assertNotIn(path, multi.active.positions)
+        for plugin in ("altaz_radec", "sep_centroid", "multi_target"):
+            self.assertFalse(self.canvas.overlay(plugin))
+        self.assertAlmostEqual(self.plugin.centre(self.host.frame_view())[0].az, old_centre[0].az + 1)
 
     def test_d_solves_the_clicked_target(self):
         self.open(self.frames[1])  # the target 25 px right of and 18 px below the boresight

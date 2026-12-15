@@ -417,7 +417,7 @@ class ImageAccessTests(unittest.TestCase):
         self.assertTrue(wait_for(self.window.frameChanged))
         self.assertEqual(overlay.count(), 1)
         self.assertEqual(len(self.canvas.overlay("probe")), 1)
-        self.open_png()
+        png = self.open_png()
         self.assertEqual(overlay.count(), 0)
         self.assertEqual(self.canvas.overlay("probe"), [])
         overlay.add_circle(1, 2, 1)
@@ -429,7 +429,7 @@ class ImageAccessTests(unittest.TestCase):
         self.assertEqual(overlay.count(), 1)
         overlay.clear()  # only the image shown
         self.assertEqual((self.canvas.overlay("probe"), overlay.count()), ([], 0))
-        self.open_png()
+        self.open(png)  # revisit the same file, without saving another version of it
         self.assertEqual(self.canvas.overlay("probe"), [on_png])
         self.open(self.dir / "img.fits")
         self.assertEqual(self.canvas.overlay("probe"), [])
@@ -974,13 +974,15 @@ class HudTests(unittest.TestCase):
         self.host.save_dialog = lambda caption, suggested, file_filter: str(out)
         probe = self.host.get("hudprobe").module_object
         export = next(a for a in self.host.get("png_export").actions)
+        plugin = self.host.get("png_export").module_object
         rng = np.random.default_rng(1)
         self.change(lambda: self.window.open_paths([self.fits_file("s.fits", rng.normal(100, 5, (80, 120)))]))
         shots, files = [], []
         for visible in (True, False):
             probe.hud.set_visible(visible)
             shots.append(self.canvas.grab().toImage())
-            export.trigger()
+            with mock.patch.object(plugin, "choose_options", return_value=plugin.Options()):
+                export.trigger()
             files.append(QImage(str(out)))
             out.unlink()
         self.assertNotEqual(shots[0], shots[1])  # the panel is on screen...

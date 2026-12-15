@@ -1,7 +1,7 @@
 {
   "id": "sep_centroid",
   "name": "SEP 质心",
-  "version": "1.5.1",
+  "version": "1.5.3",
   "api_version": 1,
   "module": "sep_centroid",
   "requires": ["sep_base"],

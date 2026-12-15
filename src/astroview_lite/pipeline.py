@@ -417,6 +417,9 @@ class FramePipeline(QObject):
             else:
                 if frame is None:
                     frame = load(job.key.path, job.key.hdu, job.key.plane)
+                    # Preserve the cache key's version through read-ahead, re-rendering and plugin callbacks.
+                    # A second stat at display time might already describe the next exposure.
+                    frame.file_stamp = job.key.stamp
                 # Checkpoint after disk load and before rendering: skip stale read-ahead
                 # or superseded settings without wasting CPU/memory on render + pyramid.
                 if job.is_cancelled():

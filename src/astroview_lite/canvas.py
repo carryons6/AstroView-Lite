@@ -14,9 +14,11 @@ import math
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import (
-    QColor, QFont, QFontDatabase, QFontMetrics, QFontMetricsF, QImage, QPainter, QPainterPath, QPen,
+    QColor, QFont, QFontDatabase, QFontMetrics, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPicture,
 )
 from PySide6.QtWidgets import QApplication, QWidget
+
+from .plugin_api import DisplayLayer
 
 BACKGROUND = QColor(22, 22, 24)
 MESSAGE_COLOR = QColor(140, 140, 145)
@@ -775,35 +777,103 @@ class ImageCanvas(QWidget):
                         (x1 - x0) * step_x, (y1 - y0) * step_y)
         painter.drawImage(target, level, QRectF(x0, y0, x1 - x0, y1 - y0))
 
-    def _paint_overlays(self, painter: QPainter) -> None:
-        dpr = self.devicePixelRatioF()
-        # The same device-pixel snapping as the image, so shapes stay on their pixels.
-        origin = QPointF(round(self._offset.x() * dpr) / dpr, round(self._offset.y() * dpr) / dpr)
-        view = QRectF(self.rect())
+    def export_layers(self, names: dict[str, str], *, fits: bool) -> tuple[DisplayLayer, ...]:
+        """Record the visible drawings without changing the current frame, zoom or HUD state."""
+        if not self._levels:
+            return ()
+        w, h = self.image_width(), self.image_height()
+        vw, vh = max(self.width(), 1), max(self.height(), 1)
+        factor = min(w / vw, h / vh)
+        layers = []
+
+        def record(group, label, kind, draw, anchor="image"):
+            pic = QPicture()
+            p = QPainter(pic)
+            try:
+                p.setFont(self.font())
+                if anchor != "image":
+                    # Screen furniture stays attached to its edge. Image shapes use native pixels.
+                    dx = w - vw * factor
+                    if anchor == "bottom":
+                        p.translate(0, h - vh * factor)
+                        p.scale(w / vw, factor)
+                    else:
+                        p.translate({"right": dx, "centre": dx / 2, "left": 0}[anchor], 0)
+                        p.scale(factor, factor)
+                draw(p)
+            finally:
+                p.end()
+            if not pic.boundingRect().isEmpty():
+                layers.append(DisplayLayer(group, label, kind, pic))
+
+        # Keep text above all line work, just as _paint_overlays does on screen.
+        shapes = [(key, s) for key, items in self._overlays.items() for s in items]
+        for key, s in sorted(shapes, key=lambda pair: isinstance(pair[1], OverlayText)):
+            if isinstance(s, OverlayText):
+                kind, label = "text", f"文字 · {s.text}"
+            elif isinstance(s, OverlayLine):
+                kind, label = "line", f"{'虚线' if s.dashed else '实线'}轨迹 · {len(s.points)} 点"
+            elif isinstance(s, OverlayCircle):
+                kind, label = "circle", f"{'虚线' if s.dashed else '实线'}圆 · 半径 {s.radius:g} px"
+            else:
+                kind, label = "cross", "十字"
+            if not isinstance(s, OverlayText):
+                # Disambiguate repeated shapes with the same coordinates as the status bar.
+                x, y = s.points[0] if isinstance(s, OverlayLine) else (s.x, s.y)
+                x, y = (x + .5, h - y + .5) if fits else (x - .5, y - .5)
+                label += f"  ({x:.1f}, {y:.1f})"
+            record(names.get(key, key), label, kind, lambda p: self._paint_overlays(p, s))
+        if self._marker is not None:
+            record("画布", "固定像素标记", "marker", lambda p: self._paint_marker(p, native=True))
+        if self.minimap_visible():
+            record("画布", "导航小图与视野框", "minimap", self._paint_minimap, "right")
+        for panel in self._hud_layout():
+            key = panel[0]
+            title = self._huds[key].title or names.get(key, key)
+            record("信息面板", title, "hud", lambda p: self._paint_huds(p, [panel]), "right")
+        if self.info_bar_visible():
+            record("画布", "全屏信息栏", "info", self._paint_info_bar, "bottom")
+        if self._toast:
+            record("临时提示", self._toast, "toast", self._paint_toast, "centre")
+        for box, text in self._badges():
+            record("临时提示", text, "badge", lambda p: self._paint_box(p, box, text), "left")
+        return tuple(layers)
+
+    def _paint_overlays(self, painter: QPainter, native_shape: OverlayShape | None = None) -> None:
+        if native_shape is None:
+            dpr = self.devicePixelRatioF()
+            # The same device-pixel snapping as the image, so shapes stay on their pixels.
+            origin = QPointF(round(self._offset.x() * dpr) / dpr, round(self._offset.y() * dpr) / dpr)
+            view, scale = QRectF(self.rect()), self._scale
+            layers = self._overlays.values()
+        else:
+            origin = QPointF()
+            view, scale = QRectF(0, 0, self.image_width(), self.image_height()), 1.0
+            layers = ((native_shape,),)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         labels = []
-        for shapes in self._overlays.values():
+        for shapes in layers:
             for shape in shapes:
                 if isinstance(shape, OverlayText):
                     labels.append(shape)
                     continue
                 pen = QPen(shape.color, shape.width)
-                pen.setCosmetic(True)
+                pen.setCosmetic(native_shape is None)
                 if getattr(shape, "dashed", False):
                     pen.setStyle(Qt.PenStyle.DashLine)
                 if isinstance(shape, OverlayLine):
-                    points = [origin + QPointF(x, y) * self._scale for x, y in shape.points]
+                    points = [origin + QPointF(x, y) * scale for x, y in shape.points]
                     if len(points) < 2 or not view.intersects(_bounds(points, shape.width)):
                         continue
                     painter.setPen(pen)
                     painter.drawPolyline(points)
                     continue
-                centre = origin + QPointF(shape.x, shape.y) * self._scale
+                centre = origin + QPointF(shape.x, shape.y) * scale
                 if isinstance(shape, OverlayCross):
                     reach = shape.size + shape.width
                 else:
-                    radius = max(MIN_OVERLAY_RADIUS, shape.radius * self._scale)
+                    radius = max(MIN_OVERLAY_RADIUS, shape.radius * scale)
                     reach = radius + shape.width
                 if not view.intersects(QRectF(centre.x() - reach, centre.y() - reach, 2 * reach, 2 * reach)):
                     continue
@@ -815,7 +885,7 @@ class ImageCanvas(QWidget):
                 else:
                     painter.drawEllipse(centre, radius, radius)
         for label in labels:  # over the shapes, so a track line does not cross the text
-            self._paint_label(painter, origin + QPointF(label.x, label.y) * self._scale, label, view)
+            self._paint_label(painter, origin + QPointF(label.x, label.y) * scale, label, view)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
     def _paint_label(self, painter: QPainter, anchor: QPointF, label: OverlayText, view: QRectF) -> None:
@@ -836,9 +906,10 @@ class ImageCanvas(QWidget):
         painter.strokePath(path, outline)
         painter.fillPath(path, label.color)
 
-    def _paint_marker(self, painter: QPainter) -> None:
-        centre = self.image_to_widget(self._marker)
-        half = self._scale / 2
+    def _paint_marker(self, painter: QPainter, *, native=False) -> None:
+        centre = self._marker if native else self.image_to_widget(self._marker)
+        scale = 1.0 if native else self._scale
+        half = scale / 2
         gap = max(4.0, half + 2.0)
         arm = gap + 9.0
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -850,7 +921,7 @@ class ImageCanvas(QWidget):
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 painter.drawLine(QPointF(centre.x() + dx * gap, centre.y() + dy * gap),
                                  QPointF(centre.x() + dx * arm, centre.y() + dy * arm))
-            if self._scale >= 6:
+            if scale >= 6:
                 painter.drawRect(QRectF(centre.x() - half, centre.y() - half, 2 * half, 2 * half))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
@@ -911,12 +982,12 @@ class ImageCanvas(QWidget):
         width, height = metrics.horizontalAdvance(text) + 28, metrics.height() + 14
         self._paint_box(painter, QRectF((self.width() - width) / 2, 16, width, height), text)
 
-    def _paint_huds(self, painter: QPainter) -> None:
+    def _paint_huds(self, painter: QPainter, panels=None) -> None:
         title_font, label_font, value_font = self._hud_fonts()
         styles = {"title": (title_font, OVERLAY_TEXT, Qt.AlignmentFlag.AlignLeft),
                   "label": (label_font, HUD_LABEL, Qt.AlignmentFlag.AlignLeft),
                   "value": (value_font, OVERLAY_TEXT, Qt.AlignmentFlag.AlignRight)}
-        for _key, rect, lines in self._hud_layout():
+        for _key, rect, lines in self._hud_layout() if panels is None else panels:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(OVERLAY)

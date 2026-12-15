@@ -81,6 +81,7 @@ class PluginInfo:
     failures: int = 0
     actions: list[QAction] = field(default_factory=list, repr=False)
     module_object: object = field(default=None, repr=False)
+    disable_callbacks: list[Callable[[], None]] = field(default_factory=list, repr=False)
     waiting_for_dependencies: bool = field(default=False, repr=False)
 
 
@@ -357,7 +358,7 @@ def _describe(exc: BaseException) -> str:
 def _frame_identity(frame) -> tuple | None:
     if frame is None:
         return None
-    return frame.path, frame.hdu_index, frame.plane, frame.width, frame.height
+    return frame.path, frame.hdu_index, frame.plane, frame.width, frame.height, frame.file_stamp
 
 
 def to_data(frame, u: float, v: float) -> tuple[float, float]:
@@ -385,7 +386,7 @@ class PluginHost(QObject):
         self.save_dialog: Callable[[str, str, str], str] = self._file_dialog
         self.launcher: Callable[[str, list[str]], bool] = _start_detached  # replaceable in tests
         self._pick: tuple[PluginInfo, Callable[[float, float], None]] | None = None
-        # Shapes per frame (path, HDU, plane, size), then per plugin; kept for the whole session.
+        # Shapes per frame (path, HDU, plane, size, file version), then per plugin.
         self._overlays: dict[tuple, dict[str, list[OverlayShape]]] = {}
         self._overlay_frame: tuple | None = _frame_identity(window.frame)  # the frame whose shapes are shown
         self._huds: dict[str, HudState] = {}
@@ -664,6 +665,11 @@ class PluginHost(QObject):
     def snapshot(self) -> DisplaySnapshot | None:
         return self.window.display_snapshot()
 
+    def export_layers(self):
+        names = {info.id: info.name for info in self.plugins if info.status == "loaded"}
+        frame = self.window.frame
+        return self.window.canvas.export_layers(names, fits=frame.is_fits) if frame else ()
+
     def frame_view(self) -> FrameView | None:
         frame = self.window.frame
         if frame is None:
@@ -674,7 +680,9 @@ class PluginHost(QObject):
             data.flags.writeable = False
         return FrameView(path=frame.path, kind=frame.kind, width=frame.width, height=frame.height,
                          data=data, hdu=frame.hdu_index if frame.is_fits else None, plane=frame.plane,
-                         unit=frame.unit, wcs=frame.wcs)
+                         unit=frame.unit, wcs=frame.wcs, file_stamp=frame.file_stamp,
+                         header=frame.header if frame.is_fits else "",
+                         primary_header=getattr(frame, "primary_header", ""))
 
     def file_sequence(self) -> FileSequence:
         paths = tuple(self.window.file_list())
@@ -699,6 +707,8 @@ class PluginHost(QObject):
         self.window.canvas.show_toast(text, 2500)
 
     def provide(self, info: PluginInfo, name: str, service: Any) -> None:
+        if info.status not in ("found", "loaded"):
+            raise LookupError("已停用插件不能提供服务")
         owner = self.services.get(name)
         if owner is not None and owner[0] != info.id:
             raise ValueError(f"服务“{name}”已由插件 {owner[0]} 提供")
@@ -711,6 +721,8 @@ class PluginHost(QObject):
 
     # ------------------------------------------------------------ picking
     def pick_point(self, info: PluginInfo, callback: Callable[[float, float], None], prompt: str) -> None:
+        if info.status not in ("found", "loaded"):
+            return
         self.window.canvas.begin_pick(prompt)  # cancels a running pick, which clears self._pick
         self._pick = (info, callback)
 
@@ -766,6 +778,8 @@ class PluginHost(QObject):
         return frame
 
     def _add_shape(self, info: PluginInfo, shape: OverlayShape) -> None:
+        if info.status not in ("found", "loaded"):
+            return
         shapes = self._overlays.setdefault(self._overlay_frame, {}).setdefault(info.id, [])
         shapes.append(shape)
         self.window.canvas.set_overlay(info.id, shapes)
@@ -787,6 +801,9 @@ class PluginHost(QObject):
             return
         for plugin_id in self._overlays.get(self._overlay_frame, {}):
             self.window.canvas.set_overlay(plugin_id, [])
+        if (identity is not None and self._overlay_frame is not None
+                and identity[0] == self._overlay_frame[0] and identity[-1] != self._overlay_frame[-1]):
+            self._overlays.pop(self._overlay_frame, None)  # a repeatedly overwritten live file
         self._overlay_frame = identity
         for plugin_id, shapes in self._overlays.get(identity, {}).items():
             self.window.canvas.set_overlay(plugin_id, shapes)
@@ -801,6 +818,8 @@ class PluginHost(QObject):
 
     # ------------------------------------------- HUD panels (experimental)
     def hud_update(self, info: PluginInfo, **changes) -> None:
+        if info.status not in ("found", "loaded"):
+            return
         state = self._huds.setdefault(info.id, HudState())
         for name, value in changes.items():
             setattr(state, name, value)
@@ -975,21 +994,32 @@ class PluginHost(QObject):
             info.error = _describe(exc)
             log.exception("plugin %s failed", info.id)
             if info.failures >= MAX_FAILURES:
-                info.status = "disabled"
-                for action in info.actions:
-                    action.setEnabled(False)
-                self._release_menu_controls(info)
-                if self._pick is not None and self._pick[0] is info:
-                    self.window.canvas.cancel_pick()
-                self._show_hud(info)  # removes the panel
-                self.pluginsChanged.emit()
-                self.toast(f"插件“{info.name}”多次出错，本次运行中已停用")
+                self._disable(info)
             else:
                 self.toast(f"插件“{info.name}”出错：{exc}")
 
+    def _disable(self, info: PluginInfo) -> None:
+        """Make the whole affected group unavailable before any cleanup can re-enter the GUI."""
+        group = [info] + [p for p in self.dependants(info) if p.status == "loaded"]
+        owners = {p.id for p in group}
+        for plugin in group:
+            plugin.status = "disabled"
+            if plugin is not info:
+                plugin.error = f"依赖插件 {info.id} 已停用"
+            for action in plugin.actions:
+                action.setEnabled(False)
+        for name, (owner, _) in list(self.services.items()):
+            if owner in owners:
+                del self.services[name]
+        for plugin in reversed(group):
+            self._cleanup(plugin)
+        self.pluginsChanged.emit()
+        extra = f"，同时停用 {len(group) - 1} 个依赖插件" if len(group) > 1 else ""
+        self.toast(f"插件“{info.name}”多次出错，本次运行中已停用{extra}")
+
     def _unload(self, info: PluginInfo) -> None:
         """Undo what a plugin did before its registration failed."""
-        self._release_menu_controls(info)
+        self._cleanup(info)
         for action in info.actions:
             for hidden in self._hidden_menu_actions.values():
                 hidden.discard(action)
@@ -1002,6 +1032,15 @@ class PluginHost(QObject):
             if action in self.window.plugin_actions:
                 self.window.plugin_actions.remove(action)
         info.actions.clear()
+
+    def _cleanup(self, info: PluginInfo) -> None:
+        for callback in reversed(info.disable_callbacks):
+            try:
+                callback()
+            except Exception:
+                log.exception("plugin %s cleanup failed", info.id)
+        info.disable_callbacks.clear()
+        self._release_menu_controls(info)
         for name in [n for n, (owner, _) in self.services.items() if owner == info.id]:
             del self.services[name]
         if self._pick is not None and self._pick[0] is info:

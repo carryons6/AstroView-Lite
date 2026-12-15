@@ -7,7 +7,8 @@
    deployment and starts a normal instance; it claims the single-instance name.
 2. A normal launch with --new-window loads every plugin in the bundle. The
    bundle must contain the six core plugins; optional ones (hud_manager, 0.3.1+;
-   multi_target, 0.3.2+; image_stack, 0.3.3+; altaz_radec, 0.3.4+) add their own
+   multi_target, 0.3.2+; image_stack, 0.3.3+; altaz_radec, 0.3.4+; auto_detect, 0.3.7+;
+   layer-aware export, 0.3.8+) add their own
    actions and checks, so older bundles can still be checked.
 3. With the normal instance running, --safe-mode opens its own window, shows the
    image and loads no plugin.
@@ -48,6 +49,7 @@ CORE_ACTIONS = {"导出显示图像…", "测量质心", "清除质心标记", "
 OPTIONAL_ACTIONS = {"hud_manager": {"HUD 管理", "暂收全部 HUD"},
                     "multi_target": {"标记新目标", "多目标模式"},
                     "image_stack": {"图像叠加…"},
+                    "auto_detect": {"自动检测移动目标…"},
                     "altaz_radec": {"解算赤经赤纬", "赤经赤纬设置…", "复制赤经赤纬", "清除赤经赤纬标记", "赤经赤纬 HUD"}}
 # The probe's star frame also carries a YaoAn-01 style alt-az pointing for altaz_radec.
 POINTING = {"TELESCOP": "YaoAn-01", "AZIMUTH": 134.86404, "ELEVATIO": 34.61818, "DATE-OBS": "2026-12-08T06:46:24.661", "DATE-MOD": "MIDDLE",
@@ -83,7 +85,7 @@ def verify_import(exe, folder, env, portable, bundle, expected):
 
 
 def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False, image_stack=False,
-               altaz_radec=False):
+               altaz_radec=False, auto_detect=False, display_export=False):
     """Drive the released plugins through Qt; compare their measurements to the checkout.
 
     With ``hud_manager`` or ``multi_target`` the bundle ships it, so the probe must also have checked it.
@@ -120,6 +122,10 @@ def verify_hud(exe, folder, env, evidence, hud_manager=False, multi_target=False
         return {"ok": False, "exit": code, "probe": record, "error": "multi_target is bundled but was not checked"}
     if image_stack and not record.get("imageStack"):
         return {"ok": False, "exit": code, "probe": record, "error": "image_stack is bundled but was not checked"}
+    if auto_detect and not record.get("autoDetect"):
+        return {"ok": False, "exit": code, "probe": record, "error": "auto_detect is bundled but was not checked"}
+    if auto_detect and display_export and not record.get("displayExport"):
+        return {"ok": False, "exit": code, "probe": record, "error": "PNG, EPS and FITS export were not checked"}
     if altaz_radec:
         if not record.get("altazRadec"):
             return {"ok": False, "exit": code, "probe": record, "error": "altaz_radec is bundled but was not checked"}
@@ -193,7 +199,8 @@ def main() -> int:
         shutil.copytree(source / "_internal", app_dir / "_internal")
         reference = folder / "expected-plugins" if args.portable_zip else app_dir / "plugins"
         install_package(plugins_zip, reference, validate_install_manifest, {})
-        bundled = {info.id for info in discover([reference])}
+        versions = {info.id: info.version for info in discover([reference])}
+        bundled = set(versions)
         result["bundledPlugins"] = sorted(bundled)
         name = f"AstroViewLiteAcceptance-{uuid.uuid4().hex}"
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", ASTROVIEW_LITE_INSTANCE=name,
@@ -248,6 +255,8 @@ def main() -> int:
                                                   hud_manager="hud_manager" in bundled,
                                                   multi_target="multi_target" in bundled,
                                                   image_stack="image_stack" in bundled,
+                                                  auto_detect="auto_detect" in bundled,
+                                                  display_export=versions.get("png_export") in ("0.2.0", "0.2.1"),
                                                   altaz_radec="altaz_radec" in bundled)
         finally:
             if primary is not None and primary.poll() is None:

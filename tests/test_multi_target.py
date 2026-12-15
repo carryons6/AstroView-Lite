@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from astropy.io import fits
+from astropy.wcs import WCS
 import numpy as np
 
 from helpers import application, wait_for, write_field_exit_sequence
@@ -178,6 +179,9 @@ class MultiTargetTests(unittest.TestCase):
         self.assertIsNone(self.canvas.hud("moving_target"))
         self.assertEqual(self.canvas.overlay("moving_target"), [])
         key(self.canvas, Qt.Key.Key_M, "M", Qt.KeyboardModifier.ShiftModifier)
+        # Offscreen Qt keeps the last press's modifiers even after a synthetic release.
+        # Clear Shift before other tests use QTableView.selectRow().
+        key(self.canvas, Qt.Key.Key_unknown, "")
         self.assertTrue(self.tracker.panel.isVisible())
         self.assertIsNone(self.single.panel)
         # 移动目标 HUD switches the targets' HUD; the settings are moving_target's.
@@ -270,7 +274,8 @@ class MultiTargetTests(unittest.TestCase):
         self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "交会（与 T2），未加入")
         row = self.tracker.table_row(t1, crossing, 5)
         self.assertEqual(row.crossing, "T2")
-        self.assertIn("交会（与 T2）", self.tracker.csv_text())
+        self.assertNotIn("交会", self.tracker.csv_text())
+        self.assertIn("交会（与 T2）", self.tracker.csv_text(include_empty=True))
         self.assertEqual(self.tracker.track_all(), (0, 2))  # only the crossing is left, and it is still one
         # The well-constrained fits predict the crossing frame within the centroid noise.
         for target, name in ((t1, "A"), (t2, "C")):
@@ -304,8 +309,9 @@ class MultiTargetTests(unittest.TestCase):
         self.assertNotIn(a, self.tracker.previews)
         self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "视场外")
         self.assertFalse(a.crossings)
-        self.assertIn("视场外", self.tracker.csv_text())
-        self.assertIn("outside", self.tracker.txt_text())
+        self.assertNotIn("视场外", self.tracker.csv_text())
+        self.assertIn("视场外", self.tracker.csv_text(include_empty=True))
+        self.assertIn("outside", self.tracker.txt_text(include_empty=True))
         self.assertEqual(self.tracker.panel.table_model._row_cells(3)[0][1:4], ("视场外", "", ""))
 
     def test_edge_star_cannot_be_assigned_to_target_predicted_outside(self):
@@ -418,8 +424,9 @@ class MultiTargetTests(unittest.TestCase):
         self.assertFalse(t1.positions[frames[0]].use)
         self.assertFalse(t1.solution.ok)  # one position left in the fit
         self.tracker.set_use(t1, frames[0], True)
-        # CSV: one row per target and file.
-        lines = self.tracker.csv_text().splitlines()
+        # Default CSV contains measurements. The optional diagnostic table also includes gaps.
+        self.assertEqual(len(self.tracker.csv_text().splitlines()), 1 + sum(len(t.positions) for t in self.tracker.targets))
+        lines = self.tracker.csv_text(include_empty=True).splitlines()
         self.assertEqual(lines[0].split(",")[:4], ["目标", "模型", "序号", "文件"])
         self.assertEqual(len(lines), 1 + 3 * len(frames))
         self.assertTrue(lines[1].startswith("Ceres,直线匀速,1,"))
@@ -634,8 +641,9 @@ class MultiTargetTests(unittest.TestCase):
         csv = self.tracker.csv_text().splitlines()
         header = csv[0].split(",")
         self.assertEqual(header[:4], ["目标", "模型", "序号", "文件"])
-        self.assertEqual(header[-13:], ["检测方式", "流量", "流量误差", "SNR", "峰值", "背景", "背景rms", "r50_px",
+        self.assertEqual(header[20:33], ["检测方式", "流量", "流量误差", "SNR", "峰值", "背景", "背景rms", "r50_px",
                                         "FWHM_px", "a_px", "b_px", "theta_deg", "像素数"])
+        self.assertEqual(header[33:], ["HDU", "平面", "孔径标志", "目标编号"])
         self.assertEqual(len(csv), 1 + 2 * len(frames))
         # TXT: one '#' header line, then aligned rows that astropy reads, notes at the end.
         from astropy.io import ascii as astropy_ascii
@@ -681,17 +689,82 @@ class MultiTargetTests(unittest.TestCase):
 
             hud = on_frame_changed = files = show_file = staticmethod(lambda *a: None)
 
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.1"):
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.5"):
             self.module.register(Context({"sep_centroid": object()}))
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.1"):  # 1.3.0: no attach_multi
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.5"):  # 1.3.0: no attach_multi
             self.module.register(Context({"moving_target_model": self.tracker.m, "moving_target": object(),
                                           "sep_centroid": object()}))
-        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.1"):  # 1.5.0: no shared bounded search
+        with self.assertRaisesRegex(RuntimeError, "moving_target 1.5.5"):  # 1.5.0: no shared bounded search
             self.module.register(Context({"moving_target_model": SimpleNamespace(set_world=lambda p, w: p),
                                           "moving_target": self.single, "sep_centroid": object()}))
         with self.assertRaisesRegex(RuntimeError, "sep_centroid 1.5.0"):
             self.module.register(Context({"moving_target_model": self.tracker.m, "moving_target": self.single,
                                           "sep_centroid": object()}))
+
+    def _check_planes(self, multi):
+        if not multi:
+            self.single.set_multi(False)
+        tr = self.tracker if multi else self.single
+        d = self.dir / "cube"
+        truth = write_sequence(d, count=4, names="A")["A"]
+        paths = list(truth)
+        for i in (0, 1, 3):
+            pix, header = fits.getdata(paths[i], header=True, memmap=False)
+            cube = np.stack([np.zeros_like(pix), pix]) if i < 2 else pix[None, :, :]
+            fits.writeto(paths[i], cube, header, overwrite=True)
+        self.open(d)
+        self.window.step_plane(1)
+        self.assertTrue(wait_for(self.window.frameChanged))
+        for path in paths[:2]:
+            self.go(path)
+            self.assertEqual(tr.mark(*truth[path]).plane, 1)
+        with mock.patch.object(tr, "search", wraps=tr.search) as search:
+            self.assertEqual(tr.track_all(), (0, 0))
+            search.assert_not_called()
+        target = tr.active if multi else tr
+        self.assertEqual(set(target.positions), set(paths[:2]))
+        self.assertEqual(len(target.solution.usable), 2)
+
+    def test_single_skips_missing_planes(self):
+        self._check_planes(False)
+
+    def test_multi_skips_missing_planes(self):
+        self._check_planes(True)
+
+    def _check_sky_export(self, multi):
+        if not multi:
+            self.single.set_multi(False)
+        tr = self.tracker if multi else self.single
+        d = self.dir / "sky"
+        truth = write_sequence(d, count=3, names="A")["A"]
+        paths = list(truth)
+        w = WCS(naxis=2)
+        w.wcs.ctype = ["GLON-TAN", "GLAT-TAN"]
+        w.wcs.crval, w.wcs.crpix, w.wcs.cdelt = [120., 30.], [81, 61], [-0.001, 0.001]
+        for path in paths[:2]:
+            with fits.open(path, mode="update") as hdul:
+                hdul[0].header.update(w.to_header())
+        self.open(d)
+        self.single.update_settings({"coords": "sky", "model": "linear"})
+        for path in paths:
+            self.go(path)
+            tr.mark(*truth[path])
+        target = tr.active if multi else tr
+        self.assertTrue(target.solution.ok)
+        self.assertEqual(len(target.solution.usable), 2)
+        columns, rows = tr.export_rows()
+        col = {column.txt: i for i, column in enumerate(columns)}
+        self.assertEqual([row[col["in_fit"]] for row in rows], [("是", "yes"), ("是", "yes"), ("否", "no")])
+        p = target.positions[paths[0]]
+        icrs = w.pixel_to_world(p.x, p.y).icrs
+        self.assertAlmostEqual(float(rows[0][col["ra_deg"]][0]), icrs.ra.deg, places=6)
+        self.assertAlmostEqual(float(rows[0][col["dec_deg"]][0]), icrs.dec.deg, places=6)
+
+    def test_single_export_uses_actual_sky_fit(self):
+        self._check_sky_export(False)
+
+    def test_multi_export_uses_actual_sky_fit(self):
+        self._check_sky_export(True)
 
     def test_nearest_gaps_and_frame_cache(self):
         gaps = self.module.nearest_gaps(np.array([0.0, 4.0, np.nan, 11.0]), np.array([1.0, 5.0, 10.0]))

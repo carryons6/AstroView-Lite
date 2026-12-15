@@ -21,7 +21,7 @@ frame has no time, the viewer's file order is used, and the panel says why.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
 import logging
@@ -38,13 +38,13 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QProgressDialog,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QProgressDialog,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 LOG = logging.getLogger("astroview_lite.image_stack")
 TITLE = "图像叠加"
-VERSION = "1.0.2"
+VERSION = "1.0.4"
 SETTINGS_KEY = "stack/v1"
 PANEL_POS_KEY = "panel_pos"
 
@@ -57,8 +57,8 @@ CLIP_ROUNDS = 5
 GROSS = 5.0  # median absolute deviations (as σ) beyond which a value is left out of the spread estimate
 MAX_COUNT = 100000
 DEFAULTS = {"count": 50, "mode": "forward", "method": "mean", "clip": 3.0}
-MEMORY_BUDGET = 512 * 2 ** 20  # bytes median and clipped mean may use at once
-# Bytes they use per float32 value read: the block itself, plus the copies and temporaries of the method.
+MEMORY_BUDGET = 512 * 2 ** 20  # working storage, excluding the full image and coverage map
+# Limit the resident input and per-band results. Reduction scratch is separately tiled below.
 OVERHEAD = {"median": 3, "clipped": 8}
 TEMP_FOLDER = "AstroViewLite-stack"
 TEMP_MAX_AGE = 86400.0  # s: stacks older than this left in the temporary folder are removed at start
@@ -70,7 +70,9 @@ EXPOSURE_KEYS = ("EXPTIME", "EXPOSURE")
 # Cards of the first frame that no longer describe the stack: structure, checksums, scaling, and times.
 DROPPED_KEYS = ("SIMPLE", "XTENSION", "BITPIX", "EXTEND", "PCOUNT", "GCOUNT", "BSCALE", "BZERO", "BLANK",
                 "CHECKSUM", "DATASUM", "DATE-MOD", "TIME-OBS", "TIME-END", "UT", "UTSTART", "UTEND", "JD",
-                "MJD-BEG", "MJD-END", "ZIMAGE", "ZBITPIX", "ZCMPTYPE", "EXTNAME", "EXTVER", "INHERIT")
+                "MJD-BEG", "MJD-END", "MJD-OBS", "MJD-AVG", "TIMESYS", "TIME-AVG", "TIME-BEG",
+                "DATE-OBS", "DATE-AVG", "DATE-BEG", "DATE-END", "EXPTOTAL", *EXPOSURE_KEYS,
+                "JD-OBS", "JD-AVG", "JD-BEG", "JD-END", "STACKSIG", "AVTYPE", "AVHDU", "AVPLANE", "ZIMAGE", "ZBITPIX", "ZCMPTYPE", "EXTNAME", "EXTVER", "INHERIT")
 # WCS keywords of a third or later axis (a cube's planes), which the 2-D stack does not have.
 AXIS_KEY = re.compile(r"(?:CTYPE|CRVAL|CRPIX|CDELT|CUNIT|CROTA|CNAME|CRDER|CSYER)([3-9]|\d\d+)"
                       r"|(?:PC|CD)(\d+)_(\d+)|(?:PV|PS)(\d+)_\d+")
@@ -120,7 +122,29 @@ class FrameTime:
     source: str = ""
     note: str = ""
     exposure: float | None = None
-    mid: bool = True  # mid-exposure; False when only the start was known
+    mid: bool = True  # False for a start or end not converted to mid-exposure
+    start: float | None = None
+    end: float | None = None
+
+    stamp: tuple[int, int] | None = None
+    kind: str = ""
+    index_order: bool = False
+
+    def interval(self):
+        """Known (start, middle, end) only; an unknown duration is not a zero exposure."""
+        start, end = self.start, self.end
+        middle = self.t if self.mid else None
+        if not self.mid and start is None and end is None:
+            start = self.t  # DATE-OBS fallback without moving_target
+        if self.exposure is not None:
+            half = self.exposure / 2
+            if middle is None:
+                middle = start + half if start is not None else end - half
+            if start is None:
+                start = middle - half
+            if end is None:
+                end = middle + half
+        return start, middle, end
 
 
 def _number(value) -> float | None:
@@ -154,13 +178,38 @@ def _card(headers, key):
     return None
 
 
+def _kind(header):
+    if header is None:
+        return ""
+    kind = str(header.get("AVTYPE", "")).strip().upper()
+    return kind if kind == "DISPLAY" else ("STACK" if "STACKMTD" in header else kind)
+
+
+def _excluded(kind, include_derived):
+    return kind == "DISPLAY" or (not include_derived and kind in ("SCIENCE", "STACK"))
+
+
+def _stamp(path):
+    try:
+        info = path.stat()
+        return info.st_mtime_ns, info.st_size
+    except OSError:
+        return None
+
+
 def date_obs_time(path: Path, hdu: int | None) -> FrameTime:
     """DATE-OBS with a time of day, for viewers without moving_target (the start of the exposure)."""
     try:
         headers = _image_headers(path, hdu)
     except Exception as exc:
         return FrameTime(note=f"无法读取头信息：{exc}")
-    exposure = next((e for e in (_number(_card(headers, k)) for k in EXPOSURE_KEYS) if e is not None), None)
+    return replace(_standalone_time(headers), kind=_kind(headers[0]))
+
+
+def _standalone_time(headers):
+    from astroview_lite.plugin_api import utc_seconds
+    exposure = next((e for e in (_number(_card(headers, k)) for k in EXPOSURE_KEYS)
+                     if e is not None and e >= 0), None)
     text = _card(headers, "DATE-OBS")
     if not isinstance(text, str) or "T" not in text.upper():
         return FrameTime(note="头信息中没有带时刻的 DATE-OBS", exposure=exposure)
@@ -169,6 +218,23 @@ def date_obs_time(path: Path, hdu: int | None) -> FrameTime:
     except ValueError:
         return FrameTime(note=f"DATE-OBS 无法解析：{text!r}", exposure=exposure)
     seconds = (moment.replace(tzinfo=None) - MJD_EPOCH).total_seconds()
+    try:
+        seconds = utc_seconds(seconds, str(_card(headers, "TIMESYS") or "").strip().upper())
+    except ValueError as exc:
+        return FrameTime(note=str(exc))
+    meaning = str(_card(headers, "DATE-MOD") or "").strip().upper()
+    if meaning in ("MID", "MIDDLE", "CENTRE", "CENTER"):
+        return FrameTime(seconds, True, "DATE-OBS", exposure=exposure)
+    if meaning in ("END", "STOP"):
+        return FrameTime(seconds, True, "DATE-OBS", exposure=exposure, mid=False, end=seconds)
+    end = _card(headers, "DATE-END")
+    if exposure is None and isinstance(end, str) and "T" in end.upper():
+        try:
+            duration = (datetime.fromisoformat(end.strip().rstrip("Zz")) - moment).total_seconds()
+            if duration >= 0:
+                exposure = duration
+        except (ValueError, TypeError):
+            pass
     return FrameTime(seconds, True, "DATE-OBS", exposure=exposure, mid=False)
 
 
@@ -203,8 +269,7 @@ class TimeReader:
     def _key(self, m, settings):
         if m is None:
             return None
-        return json.dumps({k: settings[k] for k in ("time_mode", "time_key", "time_meaning", "time_unit",
-                                                     "exposure_key")}, sort_keys=True)
+        return tuple(settings[k] for k in ("time_mode", "time_key", "time_meaning", "time_unit", "exposure_key"))
 
     def sync_rules(self):
         m, settings = self.rules()
@@ -221,27 +286,28 @@ class TimeReader:
 
     def time(self, path: Path, hdu: int | None) -> FrameTime:
         m, settings = self.sync_rules()
-        try:
-            info = os.stat(path)
-            stamp = (info.st_mtime_ns, info.st_size)
-        except OSError:
+        stamp = _stamp(path)
+        if stamp is None:
             return FrameTime(note="文件不存在")
         entry = self._cache.get((path, hdu))
         if entry is not None and entry[0] == stamp:
             return entry[1]
+        cards = self._headers.cards(path, hdu) if m is not None else None
         if m is None:
             found = date_obs_time(path, hdu)
-        elif settings["time_mode"] == "index":
-            found = FrameTime(note="移动目标插件的曝光时刻设为“等间隔（按帧序号）”")
         else:
-            cards = self._headers.cards(path, hdu)
+            # Equal spacing controls ordering only. Still aggregate reliable automatic exposure dates.
             given = m.frame_time(cards, settings)
-            exposure = None
-            if cards is not None:
-                custom = settings.get("exposure_key")
-                keys = ((custom,) if isinstance(custom, str) and custom.strip() else ()) + EXPOSURE_KEYS
-                exposure = next((e for e in (_number(cards.get(k)) for k in keys) if e is not None), None)
-            found = FrameTime(given.t, given.absolute, given.source, given.note, exposure, given.mid)
+            exposure = getattr(given, "exposure", None)
+            if not hasattr(given, "exposure") and cards is not None:  # moving_target before 1.5.3
+                custom = settings["time_mode"] == "key" and settings["time_meaning"] != "mid"
+                keys = (settings["exposure_key"],) if custom else EXPOSURE_KEYS
+                exposure = next((e for e in (_number(cards.get(k)) for k in keys if k)
+                                 if e is not None and e >= 0), None)
+            found = FrameTime(given.t, given.absolute, given.source, given.note, exposure, given.mid,
+                              getattr(given, "start", None), getattr(given, "end", None),
+                              index_order=settings["time_mode"] == "index")
+        found = replace(found, stamp=stamp, kind=_kind(cards.image) if cards is not None else found.kind)
         self._cache[(path, hdu)] = (stamp, found)
         return found
 
@@ -266,6 +332,8 @@ def order_frames(paths, time_of: Callable[[Path], FrameTime]) -> Ordering:
     """Sort ``paths`` by exposure time (ties keep the file order); file order when any time is missing."""
     paths = tuple(paths)
     times = {p: time_of(p) for p in paths}
+    if any(times[p].index_order for p in paths):
+        return Ordering(paths, times, False, "按文件序号排列，叠加头仅汇总可确定的曝光信息")
     missing = [p for p in paths if times[p].t is None]
     if missing:
         more = f" 等 {len(missing)} 帧" if len(missing) > 1 else ""
@@ -334,6 +402,8 @@ class StackResult:
     temp_path: Path | None = None
     coverage: tuple[int, int] = (0, 0)  # fewest and most frames that went into a pixel
     nan_pixels: int = 0
+    source_headers: tuple | None = None
+    source_stamps: dict | None = None
 
 
 def _hdu_index(hdul, hdu: int | None) -> int:
@@ -351,13 +421,16 @@ def _plane_index(shape: tuple, plane: int) -> tuple:
     return tuple(int(i) for i in np.unravel_index(plane, leading)) if leading else ()
 
 
-def frame_shape(path: Path, hdu: int | None, plane: int = 0) -> tuple[int, int]:
+def frame_shape(path: Path, hdu: int | None, plane: int = 0, *, include_derived=False) -> tuple[int, int]:
     """(rows, columns) of the image of ``path`` without reading its pixels."""
     from astropy.io import fits
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with fits.open(path, memmap=False, lazy_load_hdus=True, ignore_missing_simple=True) as hdul:
-            shape = hdul[_hdu_index(hdul, hdu)].shape
+            image = hdul[_hdu_index(hdul, hdu)]
+            if _excluded(_kind(image.header), include_derived):
+                raise ValueError("排除显示图、导出副本或已有叠加结果")
+            shape = image.shape
     if len(shape) < 2:
         raise ValueError("该 HDU 没有图像")
     _plane_index(shape, plane)
@@ -378,7 +451,44 @@ def read_rows(path: Path, hdu: int | None, plane: int, rows: slice | None = None
             return np.asarray(image.section[index], dtype=np.float64)
 
 
-def clipped_mean(block: np.ndarray, sigma: float, rounds: int = CLIP_ROUNDS):
+def _pixel_tiles(block, budget):
+    """Independent pixel columns, keeping all samples for a pixel together.
+
+    Reserve at least half the working budget for the float32 input band and its reduced planes.
+    Within the remainder allow 96 bytes/sample for float64 arrays, masks and nanmedian's sort
+    buffers, plus 256 bytes/output pixel for moments, centres and counts (important for few frames).
+    """
+    n = len(block)
+    pixels = block.reshape(n, -1)
+    scratch = min(64 * 2**20, budget // 2)
+    width = max(1, scratch // (96 * n + 256))
+    for start in range(0, pixels.shape[1], width):
+        part = slice(start, start + width)
+        yield part, pixels[:, part]
+
+
+def _median_into(block, result, count, budget):
+    values, counts = result.reshape(-1), count.reshape(-1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for part, tile in _pixel_tiles(block, budget):
+            finite = np.isfinite(tile)
+            counts[part] = finite.sum(axis=0)
+            tile[~finite] = np.nan  # private input band, no later readers
+            values[part] = np.nanmedian(tile, axis=0, overwrite_input=True)
+
+
+def clipped_mean(block: np.ndarray, sigma: float, rounds: int = CLIP_ROUNDS, *, budget: int = MEMORY_BUDGET):
+    """Reduce a row band without promoting the whole band to float64 at once."""
+    shape = block.shape[1:]
+    result = np.empty(math.prod(shape), dtype=np.float64)
+    count = np.empty(result.size, dtype=np.int32)
+    for part, tile in _pixel_tiles(block, budget):
+        result[part], count[part] = _clip_tile(tile, sigma, rounds)
+    return result.reshape(shape), count.reshape(shape)
+
+
+def _clip_tile(block, sigma, rounds):
     """Per-pixel mean along axis 0 after leaving out values more than ``sigma`` standard deviations from the
     centre (first the median, then the mean of the values kept, up to ``rounds`` times); also how many values
     each pixel kept.
@@ -419,9 +529,11 @@ def clipped_mean(block: np.ndarray, sigma: float, rounds: int = CLIP_ROUNDS):
         spread = np.sqrt(np.maximum(squares - total * total / np.maximum(count, 1), 0) / np.maximum(count - 1, 1))
         spread = np.where((count > 1) & (spread > 0), spread, mad)
         keep = finite
-        for _ in range(rounds):
+        for iteration in range(rounds):
             new = finite & (np.abs(block - centre) <= sigma * spread)
-            if np.array_equal(new, keep):
+            # The first pass is about the median, the next about the mean. Even if nothing
+            # was clipped initially, compare like centres before declaring convergence.
+            if iteration and np.array_equal(new, keep):
                 break
             keep = new
             count, total, _ = moments(keep)
@@ -437,7 +549,7 @@ def _require_frames(used, skipped) -> None:
 
 def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip: float = 3.0,
                  progress: Callable[[int, int, str], bool] | None = None,
-                 budget: int = MEMORY_BUDGET) -> StackResult:
+                 budget: int = MEMORY_BUDGET, *, include_derived=False, expected=None) -> StackResult:
     """Combine the displayed plane of ``paths`` pixel by pixel.
 
     The first readable frame sets the size; frames of another size, or that
@@ -448,9 +560,17 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
     paths = list(paths)
     skipped, used = [], []
     shape = None
+    stamps = {p: _stamp(p) for p in paths}
+
+    def check(path):
+        planned = getattr((expected or {}).get(path), "stamp", None)
+        if (planned is not None and planned != stamps[path]) or _stamp(path) != stamps[path]:
+            raise ValueError(f"{path.name} 在选帧或叠加期间发生变化，请重新叠加")
+
     for path in paths:
+        check(path)
         try:
-            size = frame_shape(path, hdu, plane)
+            size = frame_shape(path, hdu, plane, include_derived=include_derived)
         except Exception as exc:
             skipped.append((path, f"无法读取：{exc}"))
             continue
@@ -473,11 +593,14 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
         readable = []
         for i, path in enumerate(used):
             report(i, len(used), path.name)
+            check(path)
             try:
                 data = read_rows(path, hdu, plane)
             except Exception as exc:
                 skipped.append((path, f"无法读取：{exc}"))
                 continue
+            finally:
+                check(path)
             finite = np.isfinite(data)
             total += np.where(finite, data, 0.0)
             count += finite
@@ -488,6 +611,8 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
             result = np.where(count > 0, total / np.maximum(count, 1), np.nan)
     else:
         per_row = len(used) * columns * 4 * OVERHEAD[method]
+        if per_row > MEMORY_BUDGET:
+            raise ValueError("单行叠加已超过工作内存预算，请减少帧数或改用平均")
         step = max(1, min(rows, budget // max(per_row, 1)))
         bands = (rows + step - 1) // step
         result = np.empty(shape, dtype=np.float64)
@@ -500,30 +625,39 @@ def stack_frames(paths, hdu: int | None, plane: int, method: str = "mean", clip:
             for i, path in enumerate(used):
                 report(start // step * len(used) + i, bands * len(used),
                        f"{path.name}（第 {start + 1}–{stop} 行）" if bands > 1 else path.name)
+                check(path)
                 try:
                     block[i] = read_rows(path, hdu, plane, slice(start, stop))
                 except Exception as exc:
                     failed[path] = f"无法读取：{exc}"
+                finally:
+                    check(path)
             if failed:
                 # Previously computed rows may include these frames. Recompute with the surviving inputs.
+                del block
                 skipped.extend(failed.items())
                 used = [path for path in used if path not in failed]
                 _require_frames(used, skipped)
                 start = 0
                 continue
             if method == "median":
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    result[start:stop] = np.nanmedian(block, axis=0)
-                count[start:stop] = np.isfinite(block).sum(axis=0)
+                _median_into(block, result[start:stop], count[start:stop], budget)
             else:
-                result[start:stop], count[start:stop] = clipped_mean(block, clip)
+                result[start:stop], count[start:stop] = clipped_mean(block, clip, budget=budget)
+            del block  # release before allocating the next band
             start = stop
     report(1, 1, "")
+    try:
+        headers = _image_headers(used[0], hdu)
+    except Exception as exc:
+        raise ValueError(f"无法读取叠加首帧头信息：{exc}") from exc
+    for path in used:
+        check(path)
     data = result.astype(np.float32)
     return StackResult(data, method, clip if method == "clipped" else None, used, skipped, hdu, plane,
                        time.perf_counter() - started, coverage=(int(count.min()), int(count.max())),
-                       nan_pixels=int(np.count_nonzero(~np.isfinite(data))))
+                       nan_pixels=int(np.count_nonzero(~np.isfinite(data))), source_headers=headers,
+                       source_stamps={path: stamps[path] for path in used})
 
 
 def stack_header(result: StackResult, times: dict):
@@ -531,7 +665,7 @@ def stack_header(result: StackResult, times: dict):
     from astropy.io import fits
     first = result.used[0]
     try:
-        image, primary = _image_headers(first, result.hdu)
+        image, primary = result.source_headers or _image_headers(first, result.hdu)
     except Exception:
         image, primary = fits.Header(), fits.Header()
     header = image.copy()
@@ -551,25 +685,32 @@ def stack_header(result: StackResult, times: dict):
     if result.clip is not None:
         header["STACKSIG"] = (result.clip, "clipping threshold [sigma]")
     frames = [times.get(p) for p in result.used]
+    if result.source_stamps:
+        for path, f in zip(result.used, frames):
+            if getattr(f, "stamp", None) is not None and f.stamp != result.source_stamps[path]:
+                raise ValueError(f"{path.name} 的时刻与叠加像素来自不同版本")
     if all(f is not None and f.t is not None and f.absolute for f in frames):
+        header["TIMESYS"] = "UTC"
+        starts, mids, ends = zip(*(f.interval() for f in frames))
+        if None not in starts:
+            begin = min(starts)
+            header["DATE-OBS"] = (iso(begin), "start of the first exposure stacked")
+            header["DATE-BEG"] = (iso(begin), "start of the first exposure stacked")
+            header["MJD-OBS"] = (begin / DAY, "start of the first exposure stacked")
+        if None not in ends:
+            header["DATE-END"] = (iso(max(ends)), "end of the last exposure stacked")
+        if None not in mids:
+            average = float(np.mean(mids))
+            header["DATE-AVG"] = (iso(average), "mean mid-exposure of the frames stacked")
+            header["MJD-AVG"] = (average / DAY, "mean mid-exposure of the frames stacked")
         exposures = [f.exposure for f in frames]
-        known = all(e is not None for e in exposures)
-        starts = [f.t - (f.exposure / 2 if f.mid and f.exposure is not None else 0.0) for f in frames]
-        ends = [s + (f.exposure if f.exposure is not None else 0.0) for s, f in zip(starts, frames)]
-        mids = [s + (f.exposure / 2 if f.exposure is not None else 0.0) for s, f in zip(starts, frames)]
-        begin, end, average = min(starts), max(ends), float(np.mean(mids))
-        header["DATE-OBS"] = (iso(begin), "start of the first exposure stacked")
-        header["DATE-BEG"] = (iso(begin), "start of the first exposure stacked")
-        header["DATE-END"] = (iso(end), "end of the last exposure stacked")
-        header["DATE-AVG"] = (iso(average), "mean mid-exposure of the frames stacked")
-        header["MJD-OBS"] = (begin / DAY, "start of the first exposure stacked")
-        header["MJD-AVG"] = (average / DAY, "mean mid-exposure of the frames stacked")
-        if known:
-            key = next((k for k in EXPOSURE_KEYS if k in image or k in primary), "EXPTIME")
-            header[key] = (float(np.mean(exposures)), "mean exposure of the frames [s]")
+        if None not in exposures:
+            header["EXPTIME"] = (float(np.mean(exposures)), "mean exposure of the frames [s]")
+            if "EXPOSURE" in image or "EXPOSURE" in primary:
+                header["EXPOSURE"] = header["EXPTIME"]
             header["EXPTOTAL"] = (float(np.sum(exposures)), "total exposure of the frames stacked [s]")
     else:
-        header.add_history("Frame times unknown or relative: DATE-OBS is the first frame's")
+        header.add_history("Frame times unknown or relative. No aggregate dates written.")
     header.add_history(f"Stacked {n} frames ({METHOD_CODE[result.method]}) with AstroView Lite image_stack {VERSION}"
                        f" on {datetime.now():%Y-%m-%d %H:%M:%S}")
     source_hdu = "first image HDU" if result.hdu is None else f"HDU {result.hdu}"
@@ -621,17 +762,36 @@ class StackTool:
         self.context = context
         self.settings = self._read_settings()
         self.times = TimeReader(context)
+        self.include_derived = False
         self.result: StackResult | None = None
         self.panel: StackPanel | None = None
         self.reading_stopped = False  # the user stopped reading times; file order until the panel is opened again
         self._stacking = False
+        self._tracker = None
         self.opener = context.open_window  # replaceable in tests
         self.action = context.add_action("图像叠加…", self.open_panel, shortcut="A", name="panel",
                                          tip="按时间顺序叠加当前帧前后的多帧，在新窗口查看并导出 FITS")
         context.on_frame_changed(self._changed)
         if callable(getattr(context, "on_files_changed", None)):
             context.on_files_changed(self._changed)
+        if callable(getattr(context, "on_plugins_changed", None)):
+            context.on_plugins_changed(self._bind_tracker)
         clean_temp()
+
+    def _bind_tracker(self):
+        """The optional time service may load after this plugin or while the panel is open."""
+        try:
+            tracker = self.context.service("moving_target")
+        except LookupError:
+            tracker = None
+        if tracker is self._tracker:
+            return
+        if hasattr(self._tracker, "time_rules_changed"):
+            self._tracker.time_rules_changed.disconnect(self._changed)
+        self._tracker = tracker
+        if hasattr(tracker, "time_rules_changed"):
+            tracker.time_rules_changed.connect(self._changed)
+        self._changed()
 
     # ------------------------------------------------------------ settings
     def _read_settings(self) -> dict:
@@ -687,7 +847,14 @@ class StackTool:
                         raise Stopped()
             return self.times.time(path, hdu)
         try:
-            return order_frames(paths, time_of)
+            times = {p: time_of(p) for p in paths}
+            kept = [p for p in paths if not _excluded(times[p].kind, self.include_derived)]
+            order = order_frames(kept, times.__getitem__)
+            count = len(paths) - len(kept)
+            if count:
+                note = f"已排除 {count} 帧显示图、导出副本或叠加结果"
+                order = replace(order, note="。".join(filter(None, [order.note, note])))
+            return order
         except Stopped:
             self.reading_stopped = True
             return self._unread(paths)
@@ -716,7 +883,7 @@ class StackTool:
         return safe_name(f"stack_{paths[0].stem}_{len(paths)}") if paths else "stack"
 
     # ------------------------------------------------------------ stacking
-    def stack(self, paths, name: str = "") -> StackResult | None:
+    def stack(self, paths, name: str = "", *, times: dict | None = None) -> StackResult | None:
         """Stack ``paths`` (in order) with the current settings and open the result in a new window."""
         if self._stacking:
             return None
@@ -728,6 +895,10 @@ class StackTool:
         if len(paths) < 2:
             self.context.toast("至少需要 2 帧")
             return None
+        # A modal progress callback processes events. Keep the time rules that picked these pixels,
+        # even if another panel changes rules during the read. FrameTime values are immutable.
+        ordering_times = ({p: self.times.time(p, frame.hdu) for p in paths} if times is None
+                          else {p: times[p] for p in paths})
         self._stacking = True
         if self.panel is not None:
             self.panel.stack_button.setEnabled(False)
@@ -746,7 +917,8 @@ class StackTool:
         try:
             try:
                 result = stack_frames(paths, frame.hdu, frame.plane, self.settings["method"], self.settings["clip"],
-                                      report)
+                                      report, expected=ordering_times, include_derived=self.include_derived)
+                result.header = stack_header(result, ordering_times)
             except Stopped:
                 self.context.toast("已停止叠加")
                 return None
@@ -756,8 +928,6 @@ class StackTool:
             finally:
                 progress.close()
                 progress.deleteLater()
-            ordering_times = {p: self.times.time(p, frame.hdu) for p in result.used}
-            result.header = stack_header(result, ordering_times)
             result.name = safe_name(name) or self.default_name(result.used)
             self.result = result
             self._open(result)
@@ -796,11 +966,15 @@ class StackTool:
         target = self.context.ask_save_path("导出叠加图像", suggested, "FITS 文件 (*.fits *.fit *.fts)")
         if target is None:
             return None
-        if target.suffix.lower() not in (".fits", ".fit", ".fts"):
+        from astroview_lite.plugin_api import atomic_output
+        appended = target.suffix.lower() not in (".fits", ".fit", ".fts")
+        if appended:
             target = target.with_name(target.name + ".fits")
         try:
-            write_fits(target, result.data, result.header)
-        except OSError as exc:
+            inputs = [*result.used, *(p for p, _ in result.skipped)]
+            with atomic_output(target, protected=inputs, appended=appended) as temp:
+                write_fits(temp, result.data, result.header)
+        except (OSError, ValueError) as exc:
             self.context.toast(f"无法写入 {target.name}：{exc}")
             return None
         result.name = target.stem
@@ -810,6 +984,7 @@ class StackTool:
     # --------------------------------------------------------------- panel
     def open_panel(self) -> None:
         self.reading_stopped = False
+        self._bind_tracker()
         if self.panel is None:
             self.panel = StackPanel(self, self.context.dialog_parent())
         self.panel.refresh()
@@ -849,6 +1024,7 @@ class StackPanel(QDialog):
         self._syncing = False
         self._name_edited = False
         self.ordering: Ordering | None = None
+        self._shown = None
         self.current = -1
         self.selection: list = []
         self._note = ""
@@ -873,6 +1049,11 @@ class StackPanel(QDialog):
         count_row.addWidget(self.count_spin)
         count_row.addWidget(self.mode_combo, 1)
         form.addRow("叠加", count_row)
+        self.derived = QCheckBox("允许导出的原始像素副本和已有叠加结果", self)
+        self.derived.setToolTip("可能重复计算同一次曝光。始终排除 8 位显示图。")
+        self.derived.setChecked(tool.include_derived)
+        self.derived.toggled.connect(self._derived_changed)
+        form.addRow(self.derived)
         self.first_spin = QSpinBox(self)
         self.last_spin = QSpinBox(self)
         for spin in (self.first_spin, self.last_spin):
@@ -940,18 +1121,23 @@ class StackPanel(QDialog):
         self._restore_position()
 
     # ----------------------------------------------------------- refresh
-    def refresh(self) -> None:
+    @staticmethod
+    def _frame_key(frame):
+        return (frame.path, frame.hdu, frame.plane, getattr(frame, "file_stamp", None)) if frame else None
+
+    def refresh(self, ordering: Ordering | None = None) -> None:
         """Read the sequence again and lay out the range for the frame shown."""
         tool = self.tool
-        self.ordering = tool.ordering()
+        self.ordering = ordering or tool.ordering()
         ordering = self.ordering
         frame = tool.frame()
+        self._shown = self._frame_key(frame)
         total = len(ordering.paths)
         self.current = ordering.index(frame.path) if frame is not None else -1
         if frame is None:
             where = "没有显示 FITS 图像：打开一个 FITS 序列后再叠加。"
         elif self.current < 0:
-            where = "当前图像不在文件列表中。"
+            where = "当前图像不在可叠加的文件列表中。" + ordering.note
         else:
             order = "按曝光时刻排序" if ordering.by_time else "按文件顺序"
             where = (f"当前帧 {frame.path.name}：{order}第 {self.current + 1} / {total} 帧，"
@@ -995,7 +1181,7 @@ class StackPanel(QDialog):
     def _show_range(self) -> None:
         paths = self.selection
         ready = self.current >= 0 and len(paths) >= 2
-        self.stack_button.setEnabled(ready)
+        self.stack_button.setEnabled(ready and not self.tool._stacking)
         if not paths:
             self.range_label.setText("")
             return
@@ -1004,12 +1190,19 @@ class StackPanel(QDialog):
         text = f"将叠加第 {self.first_spin.value()}–{self.last_spin.value()} 帧，共 {len(paths)} 帧"
         if self.ordering.by_time and first is not None and first.t is not None:
             text += f"：{_clock(first)} 至 {_clock(last)}（跨 {_span(last.t - first.t)}）"
+        derived = sum(times[p].kind in ("SCIENCE", "STACK") for p in paths)
+        known = [(times[p].t, times[p].absolute) for p in paths if times[p].t is not None]
+        duplicates = len(known) - len(set(known))
+        if derived:
+            text += f"\n含 {derived} 帧导出副本或叠加结果，请核对是否重复计入曝光"
+        if duplicates:
+            text += f"\n有 {duplicates} 帧的时刻与其他帧相同"
         if self._note:
             text += f"\n{self._note}"
         if len(paths) < 2:
             text += "\n至少需要 2 帧"
         self.range_label.setText(text)
-        self.range_label.setStyleSheet("color: #e0a040;" if self._note or len(paths) < 2 else "")
+        self.range_label.setStyleSheet("color: #e0a040;" if self._note or derived or duplicates or len(paths) < 2 else "")
         if not self._name_edited:
             self.name_edit.setText(self.tool.default_name(paths))
 
@@ -1039,6 +1232,10 @@ class StackPanel(QDialog):
         self.result_label.setText(text)
 
     # ---------------------------------------------------------- controls
+    def _derived_changed(self, enabled):
+        self.tool.include_derived = enabled
+        self.refresh()
+
     def _count_changed(self, value: int) -> None:
         if self._syncing:
             return
@@ -1097,7 +1294,16 @@ class StackPanel(QDialog):
         self._name_edited = bool(text.strip())
 
     def stack(self) -> StackResult | None:
-        result = self.tool.stack(self.selection, self.name_edit.text())
+        if self.tool._stacking:
+            return None
+        # Catch silent file rewrites and older trackers that do not send rule changes.
+        latest = self.tool.ordering()
+        if latest != self.ordering or self._frame_key(self.tool.frame()) != self._shown:
+            self.refresh(latest)
+            self.tool.context.toast("帧或曝光时刻已变化，请确认更新后的范围再叠加")
+            return None
+        result = self.tool.stack(self.selection, self.name_edit.text(),
+                                 times=None if self.tool.reading_stopped else latest.times)
         if result is not None:
             self._syncing = True
             try:
@@ -1146,6 +1352,9 @@ def register(context):
     needed = ("files", "on_frame_changed", "open_window")
     if not all(callable(getattr(context, name, None)) for name in needed):
         raise RuntimeError("需要 AstroView Lite 0.3.3 或更新")
+    if not hasattr(context, "on_disable"):
+        raise RuntimeError("需要 AstroView Lite 0.3.9 或更新")
     tool = StackTool(context)
+    context.on_disable(lambda: tool.panel.close() if tool.panel else None)
     context.provide("image_stack", tool)
     return tool

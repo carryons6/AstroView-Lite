@@ -29,7 +29,9 @@ AstroView Lite 0.3.0: :meth:`PluginContext.files`, :meth:`PluginContext.on_files
 :meth:`PluginContext.set_hud_visible`, :meth:`PluginContext.huds_collapsed`,
 :meth:`PluginContext.set_huds_collapsed` and :meth:`PluginContext.on_plugins_changed`.
 AstroView Lite 0.3.2: :meth:`Overlay.add_text`. AstroView Lite 0.3.3:
-:meth:`PluginContext.open_window`.
+:meth:`PluginContext.open_window`. AstroView Lite 0.3.8: :meth:`PluginContext.export_layers`,
+:class:`DisplayLayer` and the selected HDU's header on :class:`FrameView`.
+AstroView Lite 0.3.9: primary_header, on_disable, utc_seconds and atomic_output.
 The plugin API version stays 1; a plugin that needs them checks
 ``hasattr(context, "files")`` (or ``"hud"``, ``"hud_plugins"``, or
 ``hasattr(context.overlay(), "add_text")``) and declines to start, or does
@@ -43,11 +45,14 @@ which must match the viewer's Python (CPython 3.12, 64-bit Windows, NumPy 2).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import os
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from PySide6.QtGui import QAction, QColor, QImage
+from PySide6.QtGui import QAction, QColor, QImage, QPainter, QPicture
 
 from . import APP_NAME, __version__ as APP_VERSION
 
@@ -56,8 +61,81 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QMenu, QWidget
 
 API_VERSION = 1
-__all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplaySnapshot", "FileSequence", "FrameView", "Hud",
-           "HudEntry", "Overlay", "PluginContext"]
+__all__ = ["API_VERSION", "APP_NAME", "APP_VERSION", "DisplayLayer", "DisplaySnapshot", "FileSequence", "FrameView", "Hud",
+           "HudEntry", "Overlay", "PluginContext", "utc_seconds", "atomic_output"]
+
+
+def utc_seconds(seconds: float | None, timesys: str) -> float | None:
+    """Convert a header time (seconds since MJD 0) to the viewer's UTC convention."""
+    if seconds is None or timesys in ("", "UTC", "UT", "GMT"):
+        return seconds
+    from astropy.time import Time
+    scale = {"TAI": "tai", "GPS": "tai", "TT": "tt", "ET": "tt", "TDT": "tt", "TDB": "tdb"}.get(timesys)
+    if scale is None:
+        raise ValueError(f"无法识别 TIMESYS={timesys}")
+    days, remainder = divmod(seconds + (19.0 if timesys == "GPS" else 0.0), 86400.0)
+    return float(Time(days, remainder / 86400.0, format="mjd", scale=scale).utc.mjd * 86400.0)
+
+
+@contextmanager
+def atomic_output(path: Path, *, protected=(), appended=False):
+    """Stage an export beside its destination. Only explicitly chosen existing paths may be replaced."""
+    # For an overwrite, compare file identities without re-statting the destination for every input.
+    if path.is_symlink():
+        raise ValueError("不能覆盖输入文件或符号链接，请另选文件名")
+    try:
+        existing = path.stat()
+    except FileNotFoundError:
+        existing = None
+    if appended and existing is not None:
+        raise ValueError(f"补全扩展名后 {path.name} 已存在，请明确选择保存位置")
+    for source in protected:
+        if path == source:
+            raise ValueError("不能覆盖输入文件或符号链接，请另选文件名")
+        if existing is not None:
+            try:
+                source_stat = source.stat()
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(existing, source_stat):
+                raise ValueError("不能覆盖输入文件或符号链接，请另选文件名")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".avl-", suffix=path.suffix)
+    os.close(fd)
+    temp = Path(name)
+    try:
+        yield temp
+        if appended and os.name == "nt":
+            temp.rename(path)  # Windows rename refuses to replace existing files, including on exFAT.
+        elif appended:
+            # Creating a link refuses a concurrent writer even on platforms where rename replaces.
+            os.link(temp, path)
+        else:
+            temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class DisplayLayer:
+    """One independently selectable drawing, frozen in full-resolution display coordinates.
+
+    Draw selected layers in their original order, on top of the snapshot. A
+    painter can be scaled for a preview. No live viewer objects are retained.
+    """
+
+    group: str
+    label: str
+    kind: str
+    picture: QPicture
+
+    def paint(self, painter: QPainter) -> None:
+        # QPicture otherwise rescales the geometry for an image with a custom print DPI.
+        painter.save()
+        device = painter.device()
+        painter.scale(self.picture.logicalDpiX() / device.logicalDpiX(),
+                      self.picture.logicalDpiY() / device.logicalDpiY())
+        painter.drawPicture(0, 0, self.picture)
+        painter.restore()
 
 
 @dataclass(frozen=True)
@@ -97,7 +175,8 @@ class FrameView:
 
     ``data`` is the displayed FITS plane as a read-only NumPy array (copy it
     before changing it); None for ordinary images. ``wcs`` is the celestial
-    Astropy WCS or None.
+    Astropy WCS or None. ``file_stamp`` (0.3.6+) is the displayed file's
+    (mtime_ns, size) or None if unknown, not a live stat of its path.
     """
 
     path: Path
@@ -109,6 +188,9 @@ class FrameView:
     plane: int = 0
     unit: str = ""
     wcs: Any = None
+    file_stamp: tuple[int, int] | None = None
+    header: str = ""  # selected FITS HDU, one card per line (0.3.8+)
+    primary_header: str = ""  # primary header when displaying an extension (0.3.9+)
 
     @property
     def is_fits(self) -> bool:
@@ -327,6 +409,10 @@ class PluginContext:
         """The image on screen as displayed (see :class:`DisplaySnapshot`); None when nothing is shown."""
         return self._host.snapshot()
 
+    def export_layers(self) -> tuple[DisplayLayer, ...]:
+        """Capture the visible frame's drawings (0.3.8+). Call together with snapshot() before opening a dialog."""
+        return self._host.export_layers()
+
     def frame(self) -> FrameView | None:
         """The pixel values on screen (see :class:`FrameView`); None when nothing is shown."""
         return self._host.frame_view()
@@ -364,6 +450,7 @@ class PluginContext:
     def on_frame_changed(self, callback: Callable[[], None]) -> None:
         """Call ``callback()`` after another image, HDU or cube plane is shown, or the image is closed.
 
+        A new file version at the same path also counts (0.3.6+).
         Experimental extension of API 1. Not called when only display settings
         (stretch, range, contrast) change. By then the overlay shows the
         shapes drawn on the new frame earlier, if any, and :meth:`frame`
@@ -424,6 +511,10 @@ class PluginContext:
     def set_action_in_context_menu(self, action: QAction, visible: bool) -> None:
         """Show or fold a plugin action in the top-level context menu without affecting its shortcut."""
         self._host.set_action_in_context_menu(self._info, action, bool(visible))
+
+    def on_disable(self, callback: Callable[[], None]) -> None:
+        """Clean up workers, subscriptions and dialogs when the host disables the plugin (0.3.9+)."""
+        self._info.disable_callbacks.append(callback)
 
     def on_plugins_changed(self, callback: Callable[[], None]) -> None:
         """Call back after plugins are loaded, imported, disabled or updated."""

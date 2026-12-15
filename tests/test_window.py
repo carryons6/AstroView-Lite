@@ -164,6 +164,29 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(pipeline.is_ready(neighbour, None, 0, settings))
         self.assertFalse(pipeline._failed)
 
+    def test_follow_resumes_when_writer_finishes_after_timeout(self):
+        self.open(self.fits_file("a.fits", np.zeros((3, 5), np.float32)))
+        w = self.window
+        self.assertTrue(wait_until(lambda: w._folder_ready))
+        w.act_follow.trigger()
+        late = self.dir / "b.fits"
+        late.touch()
+        w._refresh_folder(announce=False)
+        for _ in range(window_module.FOLLOW_MAX_POLLS - 1):
+            w._follow_timer.stop()
+            w._check_follow()
+        self.assertEqual(w._follow_path, late)
+        self.assertEqual(w._follow_polls, window_module.FOLLOW_MAX_POLLS)
+        fits.writeto(late, np.ones((3, 5), np.float32), overwrite=True)
+        w._refresh_folder(announce=False)  # same filename, not a new directory entry
+        self.assertTrue(wait_until(lambda: w.frame is not None and w.frame.path == late, 2500))
+        self.assertIsNone(w._follow_path)
+        self.assertFalse(w._follow_timer.isActive())
+        w._start_follow(late)
+        w.act_follow.trigger()
+        self.assertIsNone(w._follow_path)
+        self.assertFalse(w._follow_timer.isActive())
+
     def test_follow_enabled_during_initial_scan_only_follows_new_names(self):
         first = self.fits_file("a.fits", np.zeros((3, 5), np.float32))
         existing = self.fits_file("z.fits", np.ones((3, 5), np.float32))

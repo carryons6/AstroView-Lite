@@ -181,6 +181,128 @@ def register(context):
                                 "el": solved.el, "status": solved.status, "hudRows": list(rows.items()),
                                 "wcsCrval": [float(v) for v in wcs.wcs.crval], "dKey": True, "panel": True}
 
+    def verify_export():
+        """Exercise Ctrl+E with real plugin drawings, replacing only the native save chooser."""
+        import numpy as np
+        from astropy.io import fits
+        from PySide6.QtGui import QImage
+
+        host = window._plugin_host
+        module = host.get("png_export").module_object
+        if not hasattr(module, "ExportDialog"):  # legacy bundle
+            return
+        saved_dialog = host.save_dialog
+        saved = []
+        errors = []
+        accepted = []
+
+        def choose():
+            dialog = app.activeModalWidget()
+            try:
+                assert isinstance(dialog, module.ExportDialog), dialog
+                dialog.format_box.setCurrentIndex(dialog.format_box.findData(fmt))
+                dialog.select("marks")
+                choices = dialog.options()
+                assert choices.fmt == fmt and choices.preserve == (fmt == "fits")
+                assert len(choices.layers) >= 3 and all(layer.kind != "hud" for layer in choices.layers)
+                if fmt == "fits":
+                    assert dialog.grab().save(str(evidence / "export-dialog.png"))
+                accepted.append(fmt)
+                dialog.accept()
+            except Exception:
+                errors.append(traceback.format_exc())
+                if dialog is not None:
+                    dialog.reject()
+
+        try:
+            for fmt in ("png", "eps", "fits"):
+                # A modal dialog returns focus to the detector panel on the offscreen backend.
+                window.activateWindow()
+                canvas.setFocus()
+                app.processEvents()
+                dest = evidence / ("export-marks." + fmt)
+                host.save_dialog = lambda *_: str(dest)
+                QTimer.singleShot(20, choose)
+                key(Qt.Key.Key_E, "e", Qt.KeyboardModifier.ControlModifier)
+                assert not errors and fmt in accepted and dest.is_file(), (fmt, errors, canvas.toast())
+                saved.append(fmt)
+        finally:
+            host.save_dialog = saved_dialog
+        png = QImage(str(evidence / "export-marks.png")).convertToFormat(QImage.Format.Format_RGB888)
+        assert not png.isNull()
+        rows = np.frombuffer(png.constBits(), np.uint8).reshape(png.height(), png.bytesPerLine())
+        rgb = rows[:, :png.width() * 3].reshape(png.height(), png.width(), 3)
+        assert np.any(rgb[:, :, 0] != rgb[:, :, 2])
+        assert (evidence / "export-marks.eps").read_bytes().startswith(b"%!PS-Adobe-3.0 EPSF-3.0")
+        with fits.open(evidence / "export-marks.fits", checksum=True) as hdus:
+            assert hdus[0].verify_checksum() == hdus[1].verify_checksum() == 1
+            np.testing.assert_array_equal(hdus[0].data, context.frame().data)
+            np.testing.assert_array_equal(hdus["DISPLAY"].data, rgb[::-1].transpose(2, 0, 1))
+            result["displayExport"] = dict(formats=saved, layers=hdus["DISPLAY"].header["AVNLAYER"],
+                                           matchesPng=True, matchesOriginal=True)
+
+    def verify_auto_detect(tool):
+        """Run the real worker and Qt callbacks in the frozen process, including the SEP extension."""
+        import numpy as np
+        from astropy.io import fits
+        folder = report_file.parent / "blind"
+        folder.mkdir()
+        yy, xx = np.mgrid[:100, :140]
+        paths = []
+        for i in range(8):
+            data = np.random.default_rng(42 + i).normal(100, 2, xx.shape)
+            for x, y in ((100, 30), (20 + 6 * i, 20 + 3 * i), (110 - 4 * i, 82 - 2 * i)):
+                data += 140 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / 4)
+            paths.append(folder / f"scan-{i}.fits")
+            header = fits.Header({"DATE-AVG": f"2026-12-01T00:00:0{i}",
+                                  "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
+                                  "CRVAL1": 359.999, "CRVAL2": 45.0, "CRPIX1": 70.0, "CRPIX2": 50.0,
+                                  "CDELT1": -0.001, "CDELT2": 0.001})
+            fits.writeto(paths[-1], data.astype("f4"), header)
+
+        def start():
+            if window.frame is None or window.frame.path != paths[0]:
+                later(start)
+                return
+            window.activateWindow()
+            canvas.setFocus()
+            app.processEvents()
+            key(Qt.Key.Key_M, "m", Qt.KeyboardModifier.ControlModifier)
+            p = tool.panel
+            assert p is not None and p.isVisible() and p.start_button.isEnabled()
+            p.start_button.click()
+            later(check)
+
+        def check():
+            p = tool.panel
+            if p.future is not None:
+                later(check)
+                return
+            assert p.result and p.tracks.rowCount() == 2 and p.points.rowCount() == 8, p.status.text()
+            assert "WCS" in p.result.method and all(t.sky_note == "有偏移" for t in p.result.tracks)
+            speeds = sorted(t.speed for t in p.result.tracks)
+            np.testing.assert_allclose(speeds, np.sqrt([20., 45.]), atol=0.05, rtol=0)
+            assert len(canvas.overlay("auto_detect")) == 3
+            assert p.grab().save(str(evidence / "auto-detect.png"))
+            assert canvas.grab().save(str(evidence / "auto-detect-frame.png"))
+            verify_export()
+            path = folder / "candidates.csv"
+            p.context.ask_save_path = lambda *_: path
+            p.export.click()
+            assert len(path.read_text(encoding="utf-8-sig").splitlines()) == 17
+            before = len(tool.multi.targets)
+            p.add.click()
+            assert len(tool.multi.targets) == before + 1 and len(tool.multi.active.positions) == 8
+            tool.multi.panel.close()
+            p.close()
+            assert not canvas.overlay("auto_detect")
+            result["autoDetect"] = dict(speeds=speeds, frames=8, candidates=2, exported=16, transferred=8)
+            result["ok"] = True
+            finish()
+
+        window.open_paths(paths)
+        later(start)
+
     def after_edit():
         if api.last().params["detect_sigma"] != 2:
             later(after_edit)
@@ -239,6 +361,13 @@ def register(context):
             verify_image_stack(stacker)
         if altaz is not None:
             verify_altaz_radec(altaz)
+        try:
+            detector = context.service("auto_detect")
+        except LookupError:
+            pass
+        else:
+            verify_auto_detect(detector)
+            return
         result["ok"] = True
         finish()
 

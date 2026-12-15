@@ -40,6 +40,7 @@ FOLDER_SETTLE_MS = 400  # directory events arrive in bursts while a file is writ
 WARMUP_IDLE_MS = 500  # delay Astropy import until the viewer is idle
 FOLLOW_POLL_MS = 700
 FOLLOW_MAX_POLLS = 120
+FOLLOW_SLOW_MS = 5000  # stay responsive to late writers even without a directory notification
 FOLLOW_RETRIES = 3
 FITS_BLOCK = 2880
 
@@ -207,8 +208,20 @@ class MainWindow(QMainWindow):
         self.act_fullscreen = a("全屏", ["F11"], self._set_fullscreen, checkable=True)
         self.act_escape = a("取消 / 退出全屏 / 取消固定", ["Esc"], self._escape)
         self.act_help = a("快捷键", ["F1", "?"], self.toggle_help)
+        self.act_update = a("检查更新…", slot=self.check_updates, tip="检查主程序新版本，设置 GitHub 下载镜像")
         self.act_plugins = a("插件…", slot=self.show_plugin_manager, tip="查看已安装的插件或导入新插件")
         self.act_plugins.setEnabled(False)
+
+    def check_updates(self) -> None:
+        from .update_dialog import UpdateDialog
+        dialog = UpdateDialog(self._settings, self)
+        dialog.exec()
+        dialog.deleteLater()
+        if dialog.committed:
+            self.close()
+            QApplication.quit()
+        else:
+            self.canvas.setFocus()
 
     def set_plugin_host(self, host) -> None:
         self._plugin_host = host
@@ -255,6 +268,7 @@ class MainWindow(QMainWindow):
         self.open_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         bar.addWidget(self.open_button)
         bar.addAction(self.act_plugins)
+        bar.addAction(self.act_update)
         bar.addSeparator()
         bar.addAction(self.act_prev)
         bar.addAction(self.act_next)
@@ -667,7 +681,7 @@ class MainWindow(QMainWindow):
             return  # keep the previous image while a just-written file settles
         previous = self._frame
         self._shown = payload
-        self._shown_stamp = file_stamp(path)
+        self._shown_stamp = result.frame.file_stamp if isinstance(result, Result) else file_stamp(path)
         if not isinstance(result, Result):
             self._frame, self._limits, self._shown_settings = None, None, None
             self.canvas.set_message(f"无法打开 {path.name}\n\n{result}")
@@ -815,6 +829,9 @@ class MainWindow(QMainWindow):
         if self.act_follow.isChecked():
             if added and (not initial_open or not was_ready):
                 self._start_follow(max(added, key=lambda p: (file_stamp(p) or (0, 0))[0]))
+            elif self._follow_path is not None and self._follow_polls >= FOLLOW_MAX_POLLS:
+                # The late file is already listed: a rescan won't report it in `added` again.
+                self._start_follow(self._follow_path)
             elif (not initial_open and self._shown_path() in files and self._follow_path is None
                   and file_stamp(self._shown_path()) != self._shown_stamp):
                 self._start_follow(self._shown_path())  # the file on screen was rewritten
@@ -849,6 +866,9 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     def _start_follow(self, path: Path) -> None:
+        self._follow_timer.stop()
+        if self._follow_timer.interval() == FOLLOW_SLOW_MS:
+            self._follow_timer.setInterval(FOLLOW_POLL_MS)
         self._follow_path, self._follow_size, self._follow_polls = path, -1, 0
         self._check_follow()
 
@@ -867,10 +887,15 @@ class MainWindow(QMainWindow):
                 self._follow_loading, self._follow_retries = path, 0
                 self.go_to(self._files.index(path), keep_view=True, direction=1)
             return
+        if self._follow_polls >= FOLLOW_MAX_POLLS and size != self._follow_size:
+            self._follow_polls = 0  # resume the usual stability check when writing resumes
+            self._follow_timer.setInterval(FOLLOW_POLL_MS)
         self._follow_size = size
         self._follow_polls += 1
-        if self._follow_polls < FOLLOW_MAX_POLLS:
-            self._follow_timer.start()
+        if self._follow_polls == FOLLOW_MAX_POLLS:
+            self.canvas.show_toast(f"{path.name} 尚未写完，继续低频检查")
+            self._follow_timer.setInterval(FOLLOW_SLOW_MS)
+        self._follow_timer.start()
 
     def _retry_follow_later(self, path: Path) -> bool:
         if (path != self._follow_loading or not self.act_follow.isChecked()
@@ -1143,6 +1168,7 @@ class MainWindow(QMainWindow):
                 manage_menu.addAction(action)
         else:
             menu.addAction(self.act_plugins)
+        menu.addAction(self.act_update)
         menu.addAction(self.act_help)
         return menu
 

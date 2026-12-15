@@ -86,6 +86,8 @@ class Frame:
     hdu_index: int = 0
     plane: int = 0
     sample: np.ndarray | None = field(default=None, repr=False)  # cached by the renderer
+    file_stamp: tuple[int, int] | None = None  # version of the pixels, supplied by the pipeline
+    primary_header: str = ""
 
     @property
     def is_fits(self) -> bool:
@@ -236,6 +238,7 @@ def load_fits(path: Path, hdu_index: int | None = None, plane: int = 0) -> Frame
             hdu = hdul[info.index]
             # Copy before touching .data: Astropy rewrites BSCALE/BZERO afterwards.
             header = hdu.header.copy()
+            primary_header = _header_text(hdul[0].header) if info.index else ""
             try:
                 data = _read_plane(hdu, info.shape, plane)
             except Exception as exc:
@@ -249,7 +252,7 @@ def load_fits(path: Path, hdu_index: int | None = None, plane: int = 0) -> Frame
         path=path, kind="fits", width=info.width, height=info.height,
         description=str(data.dtype), data=data, header=_header_text(header),
         unit=str(header.get("BUNIT", "")).strip(), wcs=_celestial_wcs(header),
-        hdus=tuple(hdus), hdu_index=info.index, plane=plane,
+        hdus=tuple(hdus), hdu_index=info.index, plane=plane, primary_header=primary_header,
     )
 
 

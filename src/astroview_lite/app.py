@@ -88,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--safe-mode", action="store_true",
                         help="安全模式：不加载插件，并总是新开一个窗口")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
+    parser.add_argument("--updated", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--update-failed", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--smoke-test", metavar="REPORT_JSON", help=argparse.SUPPRESS)
     # Acceptance tests: write what the first shown image was, then quit.
     parser.add_argument("--report-shown", metavar="REPORT_JSON", help=argparse.SUPPRESS)
@@ -123,6 +125,11 @@ def main(argv: list[str] | None = None) -> int:
         from .plugins import start_plugins
         plugins = start_plugins(window, settings)  # loads after the file request above
         window.set_plugin_host(plugins)
+    if args.updated or args.update_failed:
+        notice = f"已更新到 {__version__}" if args.updated else f"更新失败，已恢复 {__version__}"
+        if args.safe_mode:
+            notice += "（安全模式）"
+        QTimer.singleShot(300, lambda: window.canvas.show_toast(notice, 5500))
     if args.report_shown:
         report_when_shown(window, plugins, Path(args.report_shown), safe_mode=args.safe_mode)
     try:
@@ -161,7 +168,7 @@ def run_smoke_test(report: Path) -> int:
     from astropy.io import fits
     from .window import MainWindow
 
-    result = {"ok": False}
+    result = {"ok": False, "version": __version__}
     try:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "smoke.fits"

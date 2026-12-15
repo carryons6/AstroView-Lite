@@ -62,7 +62,7 @@ from PySide6.QtWidgets import (
 
 LOG = logging.getLogger("astroview_lite.altaz_radec")
 TITLE = "地平式赤经赤纬"
-VERSION = "1.2.1"
+VERSION = "1.2.3"
 SETTINGS_KEY = "altaz/v3"  # per telescope since 1.1.0; v1 and v2 had one orientation for all: not carried over
 PANEL_POS_KEY = "panel_pos"
 
@@ -631,6 +631,7 @@ class Solved:
     status: int  # IERS status of the time
     key: tuple  # AltAzRadec.key() when solved
     wcs_offset: float | None = None  # arcsec from the frame's own WCS position, when it has one
+    file_stamp: tuple[int, int] | None = None
 
     def text(self) -> str:
         p = self.pointing
@@ -660,7 +661,7 @@ class AltAzRadec:
         self.results: dict[tuple, Solved] = {}  # (path, hdu, plane) -> the last target solved there
         self.used = False  # the HUD shows once D or a linked Q measurement was used
         self.panel: SettingsPanel | None = None
-        self._centres: dict = {}  # (path, hdu, key) -> (ra, dec, status) of the boresight, for the HUD
+        self._centres: dict = {}  # (path, hdu) -> (file version and settings, boresight or error)
         self.labels = callable(getattr(context.overlay(), "add_text", None))  # AstroView Lite 0.3.2
         self.hud = context.hud()
         self.hud.set_title(TITLE)
@@ -687,7 +688,16 @@ class AltAzRadec:
         self._notify = QTimer(interval=NOTIFY_MS, singleShot=True)
         self._notify.timeout.connect(self._notify_trackers)
         context.on_frame_changed(self.refresh)
+        tracker = context.service("moving_target")
+        if hasattr(tracker, "time_rules_changed"):
+            tracker.time_rules_changed.connect(self.refresh)
         unsubscribe = centroid.subscribe_picks(self._on_sep_pick)
+        if hasattr(context, "on_disable"):
+            context.on_disable(unsubscribe)
+            context.on_disable(self._notify.stop)
+            context.on_disable(lambda: self.panel.close() if self.panel else None)
+            if hasattr(tracker, "time_rules_changed"):
+                context.on_disable(lambda: tracker.time_rules_changed.disconnect(self.refresh))
         parent = context.dialog_parent()
         if parent is not None:
             parent.destroyed.connect(unsubscribe)
@@ -719,6 +729,9 @@ class AltAzRadec:
         if changed & GEOMETRY_KEYS:
             self._version += 1
             self._centres.clear()
+            tracker = self.context.service("moving_target")
+            if hasattr(tracker, "pointing_rules_changed"):
+                tracker.pointing_rules_changed.emit()
             self._notify.start()
         self.refresh()
 
@@ -839,7 +852,8 @@ class AltAzRadec:
             if sky is not None:
                 offset = separation(float(ra[0]), float(dec[0]), *sky)
         return Solved(frame.path, frame.hdu, frame.plane, float(x), float(y), how, float(radius), float(ra[0]),
-                      float(dec[0]), az, el, xi, eta, pointing, int(status[0]), self.key(), offset)
+                      float(dec[0]), az, el, xi, eta, pointing, int(status[0]), self.key(), offset,
+                      getattr(frame, "file_stamp", None))
 
     def start_solve(self) -> None:
         if self.context.is_picking():
@@ -894,6 +908,9 @@ class AltAzRadec:
             return None
         key = (frame.path, frame.hdu, frame.plane)
         solved = self.results.get(key)
+        if solved is not None and solved.file_stamp != getattr(frame, "file_stamp", None):
+            del self.results[key]  # the old centroid does not belong to these pixels
+            return None
         if solved is not None and solved.key != self.key():
             again = self.solve(frame, solved.x, solved.y, solved.how, solved.radius)
             solved = None if isinstance(again, str) else again
@@ -940,19 +957,21 @@ class AltAzRadec:
 
     def centre(self, frame):
         """(ra, dec, status) of the frame's boresight, or the reason there is none."""
-        cache = (frame.path, frame.hdu, self.key())
-        if cache not in self._centres:
+        cache = (frame.path, frame.hdu)
+        version = (getattr(frame, "file_stamp", None), self.key())
+        if cache not in self._centres or self._centres[cache][0] != version:
             pointing = self.pointing(self.headers.cards(frame.path, frame.hdu))
             if isinstance(pointing, str):
-                self._centres[cache] = pointing
+                answer = pointing
             else:
                 try:
                     ra, dec, status = equatorial([pointing], [pointing.az], [pointing.el])
-                    self._centres[cache] = (pointing, float(ra[0]), float(dec[0]), int(status[0]))
+                    answer = (pointing, float(ra[0]), float(dec[0]), int(status[0]))
                 except Exception as exc:
                     LOG.exception("赤经赤纬换算失败")
-                    self._centres[cache] = f"换算失败：{exc}"
-        return self._centres[cache]
+                    answer = f"换算失败：{exc}"
+            self._centres[cache] = version, answer
+        return self._centres[cache][1]
 
     def pointing_rows(self, pointing: Pointing) -> list[tuple[str, str]]:
         sx, sy = pointing.sx, pointing.sy

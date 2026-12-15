@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+import heapq
+import io
 import json
 import logging
 import math
@@ -38,16 +40,18 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
+import time
 from typing import Callable
 import unicodedata
 import warnings
 
 import numpy as np
-from PySide6.QtCore import QAbstractTableModel, QItemSelectionModel, QModelIndex, Qt, QTimer
+from PySide6.QtCore import QAbstractTableModel, QEventLoop, QItemSelectionModel, QModelIndex, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGroupBox,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QTableView,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QSpinBox, QTableView,
     QVBoxLayout, QWidget,
 )
 
@@ -141,7 +145,8 @@ _DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{1,2})(?::(\
                    re.IGNORECASE)
 _OLD_DATE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{2})")  # DD/MM/YY, used before 2000
 _CLOCK = re.compile(r"(\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d*)?))?")
-CLOCK_KEYS = ("TIME-OBS", "UT", "UTSTART")
+CLOCK_KEYS = {"DATE-OBS": ("TIME-OBS", "UT", "UTSTART"), "DATE-BEG": ("TIME-BEG", "UTSTART"),
+              "DATE-AVG": ("TIME-AVG",), "DATE-END": ("TIME-END", "UTEND")}
 # DATE-MOD (written by e.g. the YaoAn-01 cameras) says which moment of the exposure DATE-OBS gives.
 MID_WORDS = {"MIDDLE", "MID", "CENTER", "CENTRE"}
 END_WORDS = {"END", "STOP"}
@@ -233,6 +238,9 @@ class FrameTime:
     source: str = ""
     note: str = ""
     mid: bool = True  # given as, or converted to, mid-exposure
+    exposure: float | None = None  # duration actually used, seconds; never a disabled setting
+    start: float | None = None  # independently known boundaries (also when duration is unknown)
+    end: float | None = None
 
 
 def _exposure(cards: Cards, keys) -> tuple[float | None, str]:
@@ -252,7 +260,7 @@ def _date_card(cards: Cards, key: str) -> tuple[float, str] | None:
     seconds, has_clock = parsed
     if has_clock:
         return seconds, key
-    for clock_key in CLOCK_KEYS:
+    for clock_key in CLOCK_KEYS.get(key, ()):
         clock = cards.get(clock_key)
         of_day = parse_clock(clock) if isinstance(clock, str) else None
         if of_day is not None:
@@ -283,30 +291,38 @@ def auto_time(cards: Cards) -> FrameTime:
     """Mid-exposure from the usual keywords: DATE-AVG, MJD-AVG; DATE-OBS when DATE-MOD calls it the middle
     (or end); then start + exposure / 2, then (start + end) / 2."""
     mid = _date_card(cards, "DATE-AVG") or _day_card(cards, "MJD-AVG")
-    if mid is not None:
-        return FrameTime(mid[0], True, mid[1])
     exposure, exposure_key = _exposure(cards, EXPOSURE_KEYS)
     moment = cards.get("DATE-MOD")
     moment = moment.strip().upper() if isinstance(moment, str) else ""
     observed = _date_card(cards, "DATE-OBS") if moment in MID_WORDS | END_WORDS else None
+    # DATE-OBS marked MIDDLE or END is not also a start. DATE-BEG/MJD-BEG are unambiguous.
+    start = _first(cards, _STARTS[:2] if observed else _STARTS)
+    end = observed if observed and moment in END_WORDS else _first(cards, _ENDS)
+    if start and end and end[0] < start[0]:
+        end = None
+    if mid is not None or (observed and moment in MID_WORDS):
+        t, label = mid or (observed[0], f"{observed[1]}（DATE-MOD={moment}）")
+        if exposure is None and start and end:
+            exposure = end[0] - start[0]
+        return FrameTime(t, True, label, exposure=exposure, start=start[0] if start else None,
+                         end=end[0] if end else None)
     if observed is not None:
         label = f"{observed[1]}（DATE-MOD={moment}）"
-        if moment in MID_WORDS:
-            return FrameTime(observed[0], True, label)
         if exposure is not None:
-            return FrameTime(observed[0] - exposure / 2, True, f"{label} − {exposure_key}/2")
-        return FrameTime(observed[0], True, label, "缺少曝光时长，按曝光结束计", mid=False)
-    start, end = _first(cards, _STARTS), _first(cards, _ENDS)
+            return FrameTime(observed[0] - exposure / 2, True, f"{label} − {exposure_key}/2", exposure=exposure)
+        if not start or not end:
+            return FrameTime(observed[0], True, label, "缺少曝光时长，按曝光结束计", mid=False, end=observed[0])
     if start is not None and exposure is not None:
-        return FrameTime(start[0] + exposure / 2, True, f"{start[1]} + {exposure_key}/2")
-    if start is not None and end is not None and end[0] >= start[0]:
-        return FrameTime((start[0] + end[0]) / 2, True, f"({start[1]} + {end[1]})/2")
+        return FrameTime(start[0] + exposure / 2, True, f"{start[1]} + {exposure_key}/2", exposure=exposure)
+    if start is not None and end is not None:
+        return FrameTime((start[0] + end[0]) / 2, True, f"({start[1]} + {end[1]})/2",
+                         exposure=end[0] - start[0], start=start[0], end=end[0])
     if end is not None and exposure is not None:
-        return FrameTime(end[0] - exposure / 2, True, f"{end[1]} − {exposure_key}/2")
+        return FrameTime(end[0] - exposure / 2, True, f"{end[1]} − {exposure_key}/2", exposure=exposure)
     if start is not None:
-        return FrameTime(start[0], True, start[1], "缺少曝光时长，按曝光开始计", mid=False)
+        return FrameTime(start[0], True, start[1], "缺少曝光时长，按曝光开始计", mid=False, start=start[0])
     if end is not None:
-        return FrameTime(end[0], True, end[1], "缺少曝光时长，按曝光结束计", mid=False)
+        return FrameTime(end[0], True, end[1], "缺少曝光时长，按曝光结束计", mid=False, end=end[0])
     return FrameTime(note="头信息中没有曝光时刻")
 
 
@@ -345,22 +361,34 @@ def key_time(cards: Cards, key: str, meaning: str, unit: str, exposure_key: str)
         return FrameTime(note=f"{key} 的值无法解析为时刻：{value!r}")
     t, absolute = found
     if meaning == "mid":
-        return FrameTime(t, absolute, key)
+        return FrameTime(t, absolute, key, exposure=_exposure(cards, EXPOSURE_KEYS)[0])
     exposure, used = _exposure(cards, (exposure_key,) if exposure_key else ())
     if exposure is None:
-        return FrameTime(t, absolute, key, f"缺少曝光时长 {exposure_key or '（未指定）'}，未换算到曝光中点", mid=False)
+        return FrameTime(t, absolute, key, f"缺少曝光时长 {exposure_key or '（未指定）'}，未换算到曝光中点",
+                         mid=False, start=t if meaning == "start" else None, end=t if meaning == "end" else None)
     if meaning == "start":
-        return FrameTime(t + exposure / 2, absolute, f"{key} + {used}/2")
-    return FrameTime(t - exposure / 2, absolute, f"{key} − {used}/2")
+        return FrameTime(t + exposure / 2, absolute, f"{key} + {used}/2", exposure=exposure)
+    return FrameTime(t - exposure / 2, absolute, f"{key} − {used}/2", exposure=exposure)
 
 
 def frame_time(cards: Cards | None, settings) -> FrameTime:
     if cards is None:
         return FrameTime(note="无法读取头信息")
     if settings["time_mode"] == "key":
-        return key_time(cards, settings["time_key"], settings["time_meaning"], settings["time_unit"],
-                        settings["exposure_key"])
-    return auto_time(cards)
+        found = key_time(cards, settings["time_key"], settings["time_meaning"], settings["time_unit"],
+                         settings["exposure_key"])
+    else:
+        found = auto_time(cards)
+    # auto_time and key_time return native dates: the pointing service needs the original scale.
+    scale = str(cards.get("TIMESYS") or "").strip().upper()
+    if found.t is None or not found.absolute or scale in ("", "UTC", "UT", "GMT"):
+        return found
+    from astroview_lite.plugin_api import utc_seconds
+    try:
+        return replace(found, t=utc_seconds(found.t, scale), start=utc_seconds(found.start, scale),
+                       end=utc_seconds(found.end, scale), source=f"{found.source} ({scale} → UTC)")
+    except ValueError as exc:
+        return FrameTime(note=str(exc))
 
 
 def format_clock(t: float, absolute: bool, *, full: bool = False) -> str:
@@ -601,10 +629,23 @@ def from_plane(xi: float, eta: float, lon0: float, lat0: float) -> tuple[float, 
     return math.degrees(a) % 360.0, math.degrees(d)
 
 
+def _native_icrs(wcs) -> bool:
+    # Keep the inexpensive numeric path for the many sampled points on an ICRS track.
+    axes = wcs.wcs
+    return (axes.radesys == "ICRS" and axes.lng >= 0 and axes.lat >= 0
+            and axes.ctype[axes.lng].startswith("RA--") and axes.ctype[axes.lat].startswith("DEC-")
+            and str(axes.cunit[axes.lng]) == str(axes.cunit[axes.lat]) == "deg")
+
+
 def pixel_to_sky(wcs, x: float, y: float) -> tuple[float, float] | None:
+    """Return ICRS RA and Dec in degrees, regardless of the native celestial axes."""
     try:
-        world = wcs.pixel_to_world_values(x, y)
-        lon, lat = float(world[wcs.wcs.lng]), float(world[wcs.wcs.lat])
+        if _native_icrs(wcs):
+            world = wcs.pixel_to_world_values(x, y)
+            lon, lat = float(world[wcs.wcs.lng]), float(world[wcs.wcs.lat])
+        else:
+            icrs = wcs.pixel_to_world(x, y).icrs
+            lon, lat = float(icrs.ra.deg), float(icrs.dec.deg)
     except Exception:
         LOG.debug("无法换算天球坐标", exc_info=True)
         return None
@@ -613,9 +654,13 @@ def pixel_to_sky(wcs, x: float, y: float) -> tuple[float, float] | None:
 
 def sky_to_pixel(wcs, lon: float, lat: float) -> tuple[float, float] | None:
     try:
-        world = [0.0, 0.0]
-        world[wcs.wcs.lng], world[wcs.wcs.lat] = lon, lat
-        x, y = wcs.world_to_pixel_values(*world)
+        if _native_icrs(wcs):
+            world = [0.0, 0.0]
+            world[wcs.wcs.lng], world[wcs.wcs.lat] = lon, lat
+            x, y = wcs.world_to_pixel_values(*world)
+        else:
+            from astropy.coordinates import SkyCoord
+            x, y = wcs.world_to_pixel(SkyCoord(lon, lat, unit="deg", frame="icrs"))
         x, y = float(x), float(y)
     except Exception:
         LOG.debug("无法换算像素坐标", exc_info=True)
@@ -661,7 +706,7 @@ class Position:
     use: bool = True
     hdu: int | None = None
     plane: int = 0
-    lon: float | None = None  # world position on that frame's WCS, degrees
+    lon: float | None = None  # ICRS RA and Dec, degrees
     lat: float | None = None
     radius: float = MANUAL_RADIUS
     snr: float | None = None
@@ -669,10 +714,34 @@ class Position:
     sep: dict | None = None  # SEP values (see sep_values); None for a click without a source
     az: float | None = None  # the target's azimuth and elevation (degrees), when lon/lat come from an alt-az
     el: float | None = None  # pointing (altaz_radec, 1.5.0)
+    file_stamp: tuple[int, int] | None = None
 
 
 def copy_position(position: Position) -> Position:
     return replace(position, sep=dict(position.sep) if position.sep else None)
+
+
+def matches_plane(positions, sample) -> bool:
+    """One track measures a single HDU/plane across files. An empty track has no binding."""
+    first = next(iter(positions.values()), None)
+    return (first is None or sample is None or
+            (first.plane == sample.plane and (first.hdu is None or sample.hdu is None or first.hdu == sample.hdu)))
+
+
+def discard_replaced(positions, frame=None, *, progress=None) -> int:
+    """Reject stale measurements even when their files have not been revisited in the viewer."""
+    removed = 0
+    for path, position in list(positions.items()):
+        if progress:
+            progress.pulse("正在核对实测位置…")
+        stamp = position.file_stamp
+        if stamp is None:
+            continue
+        shown = getattr(frame, "file_stamp", None) if frame is not None and frame.path == path else None
+        if stamp != file_stamp(path) or (shown is not None and shown != stamp):
+            del positions[path]
+            removed += 1
+    return removed
 
 
 def set_world(position: Position, wcs) -> Position:
@@ -780,6 +849,12 @@ class Solution:
     def is_outlier(self, position: Position) -> bool:
         return any(p is position for p in self.outliers)
 
+    def fit_flags(self) -> dict[Path, tuple[str, str]]:
+        """CSV/TXT membership of the final fit, not the user's eligibility checkboxes."""
+        flags = {p.path: ("是", "yes") for p in self.usable} if self.ok else {}
+        flags.update({p.path: ("离群", "outlier") for p in self.outliers})
+        return flags
+
     def coordinates(self, position: Position) -> tuple[float, float] | None:
         if self.coords == "pixel":
             return position.x, position.y
@@ -795,30 +870,39 @@ class Solution:
         return sky_to_pixel(wcs, *from_plane(u, v, *self.reference)) if wcs is not None else None
 
 
-def solve(positions: dict, sequence, frame_times: Callable[[Path], FrameTime], settings) -> Solution:
+def solve(positions: dict, sequence, frame_times: Callable[[Path], FrameTime], settings, *,
+          index=None, progress=None) -> Solution:
     """Fit the ticked positions with the chosen model, time basis and coordinates."""
     model, coords = settings["model"], settings["coords"]
     needed = NEEDED[model]
     chosen = [p for p in positions.values() if p.use]
     notes = []
-    index = {path: float(i) for i, path in enumerate(sequence)}
     basis, absolute = "index", False
-    time_of: Callable[[Path], float | None] = index.get
     if settings["time_mode"] != "index":
-        times = {p.path: frame_times(p.path) for p in chosen}
+        times = {}
+        for p in chosen:
+            if progress:
+                progress.pulse("正在读取实测帧时间…")
+            times[p.path] = frame_times(p.path)
         missing = [p.path for p in chosen if times[p.path].t is None]
         if missing:
             more = f" 等 {len(missing)} 帧" if len(missing) > 1 else ""
             notes.append(f"{missing[0].name}{more} 无曝光时刻（{times[missing[0]].note}），已改用等间隔")
+        elif len({t.absolute for t in times.values()}) > 1:
+            notes.append("绝对时刻和相对秒数不能混用，已改用等间隔")
         else:
             basis = "time"
             absolute = all(times[p.path].absolute for p in chosen)
 
             def time_of(path):
-                return frame_times(path).t
+                found = times[path] if path in times else frame_times(path)
+                return found.t if found.absolute == absolute else None
             if len({times[p.path].mid for p in chosen}) > 1:
                 notes.append("部分帧缺少曝光时长，未换算到曝光中点")
     if basis == "index":
+        if index is None:
+            index = {path: i for i, path in enumerate(sequence)}
+        time_of = index.get
         outside = sum(p.path not in index for p in chosen)
         if outside:
             notes.append(f"{outside} 个位置不在当前文件列表中，等间隔时不参与拟合")
@@ -845,6 +929,8 @@ def solve(positions: dict, sequence, frame_times: Callable[[Path], FrameTime], s
     solution.outliers = tuple(p for p, kept in zip(usable, keep) if not kept)
     residuals = {}
     for position in positions.values():
+        if progress:
+            progress.pulse("正在计算轨迹残差…")
         t, here = time_of(position.path), solution.coordinates(position)
         if t is not None and here is not None:
             u, v = solution.fit.at(t)
@@ -859,11 +945,12 @@ def in_image(shape: tuple[int, int], x: float, y: float) -> bool:
     return -0.5 <= x < width - 0.5 and -0.5 <= y < height - 0.5
 
 
-def predict(solution: Solution | None, path: Path, wcs=None, *, shape=None) -> Prediction | None:
+def predict(solution: Solution | None, path: Path, wcs=None, *, shape=None, t=None) -> Prediction | None:
     """Where the model puts the target on ``path`` (a frame with ``wcs`` on the sky)."""
     if solution is None or not solution.ok:
         return None
-    t = solution.time_of(path)
+    if t is None:
+        t = solution.time_of(path)
     if t is None:
         return None
     point = solution.point(t, wcs)
@@ -899,6 +986,8 @@ def search_image(data, prediction, centroid, settings, track_r50) -> Search:
         result = centroid.refine_at(data, prediction.x, prediction.y, r50=track_r50(), max_offset=radius)
     else:
         result = centroid.measure_at(data, prediction.x, prediction.y, max_offset=radius)
+    if result is None:
+        return Search(prediction, radius, None, "质心服务已停用")
     if not result.ok:
         return Search(prediction, radius, result, result.reason)
     if not in_image(data.shape, result.x, result.y):
@@ -958,20 +1047,29 @@ def celestial_wcs(header):
 
 
 def read_plane(path: Path, hdu: int | None, plane: int = 0) -> tuple[np.ndarray, int]:
-    """The 2-D pixel array of ``path`` in file row order, as the viewer shows it."""
+    """Read exactly the requested plane. Browsing may clamp an index; measuring must not."""
     from astropy.io import fits
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with fits.open(path, memmap=False, ignore_missing_simple=True) as hdul:
             if hdu is None:
-                hdu = next(i for i, h in enumerate(hdul) if h.is_image and h.data is not None and h.data.ndim >= 2)
-            data = hdul[hdu].data
-            if data is None or data.ndim < 2:
+                hdu = next(i for i, h in enumerate(hdul) if h.is_image and len(h.shape) >= 2 and all(h.shape))
+            image = hdul[hdu]
+            if not image.is_image or len(image.shape) < 2 or not all(image.shape):
                 raise ValueError("该 HDU 没有图像")
-            if data.ndim > 2:
-                planes = data.reshape(-1, *data.shape[-2:])
-                data = planes[min(max(plane, 0), len(planes) - 1)]
-            return np.array(data, dtype=np.float64), hdu
+            leading = image.shape[:-2]
+            if not 0 <= plane < math.prod(leading):
+                raise ValueError(f"缺少第 {plane + 1} 个平面")
+            index = tuple(int(i) for i in np.unravel_index(plane, leading)) if leading else ()
+            return np.asarray(image.section[index + (slice(None), slice(None))], dtype=np.float64), hdu
+
+
+def file_stamp(path: Path):
+    try:
+        info = os.stat(path)
+        return info.st_mtime_ns, info.st_size
+    except OSError:
+        return None
 
 
 class HeaderCache:
@@ -987,10 +1085,8 @@ class HeaderCache:
         self._pointing = pointing
 
     def _entry(self, path: Path, hdu: int | None):
-        try:
-            info = os.stat(path)
-            stamp = (info.st_mtime_ns, info.st_size)
-        except OSError:
+        stamp = file_stamp(path)
+        if stamp is None:
             return None
         key = (path, hdu)
         entry = self._entries.get(key)
@@ -1066,7 +1162,10 @@ class HeaderCache:
         return None
 
     def prediction(self, solution, path: Path, hdu: int | None, *, frame=None, wcs=None) -> Prediction | None:
-        if solution is None or not solution.ok or solution.time_of(path) is None:
+        if solution is None or not solution.ok:
+            return None
+        t = solution.time_of(path)
+        if t is None:
             return None
         if frame is not None and frame.path == path:
             if not frame.is_fits or frame.data is None:
@@ -1079,12 +1178,14 @@ class HeaderCache:
             shape = self.shape(path, hdu)
         if wcs is None and solution.coords == "sky":
             wcs = self.wcs(path, hdu)
-        return predict(solution, path, wcs, shape=shape)
+        return predict(solution, path, wcs, shape=shape, t=t)
 
-    def drop_outside_detections(self, positions: dict[Path, Position]) -> int:
+    def drop_outside_detections(self, positions: dict[Path, Position], *, progress=None) -> int:
         """Discard previously auto-measured coordinates that cannot lie on their own image."""
         invalid = []
         for path, position in positions.items():
+            if progress:
+                progress.pulse("正在核对图像范围…")
             if position.kind == "auto":
                 shape = self.shape(path, position.hdu)
                 if shape is not None and not in_image(shape, position.x, position.y):
@@ -1124,7 +1225,7 @@ def _fixed(value, decimals) -> str:
 
 # ------------------------------------------------------------ SEP values
 
-SEP_KEYS = ("flux", "flux_err", "snr", "peak", "background", "rms", "r50", "fwhm", "a", "b", "theta", "npix")
+SEP_KEYS = ("flux", "flux_err", "snr", "peak", "background", "rms", "r50", "fwhm", "a", "b", "theta", "npix", "aperture_flags")
 SHAPE_KEYS = ("peak", "r50", "fwhm", "a", "b", "theta", "npix")  # winpos from a prediction does not measure these
 METHOD_TEXT = {"extract": "提取", "winpos": "winpos"}
 
@@ -1171,7 +1272,17 @@ def sep_cells(position) -> tuple[str, str, str, str]:
         lines.append("方式：winpos，从预测位置求窗口质心；窗口取轨迹的 r50，不测形状")
     else:
         lines.append("方式：sep.extract 提取后 winpos")
+    if sep.get("aperture_flags"):
+        flux += " *"
+        lines.append(aperture_warning(sep))
     return flux, snr, fwhm, "\n".join(lines)
+
+
+def aperture_warning(sep):
+    flags = sep.get("aperture_flags")
+    if not flags:
+        return ""
+    return f"{'孔径截断' if flags & 16 else '孔径异常'}（SEP 标志 {flags}）"
 
 
 def flux_text(position) -> str | None:
@@ -1180,7 +1291,7 @@ def flux_text(position) -> str | None:
         return None
     error = f" ± {sep['flux_err']:.3g}" if sep.get("flux_err") is not None else ""
     snr = f" · SNR {sep['snr']:.1f}" if sep.get("snr") is not None else ""
-    return f"{sep['flux']:.5g}{error}{snr}"
+    return f"{sep['flux']:.5g}{error}{snr} {aperture_warning(sep)}".rstrip()
 
 
 # ---------------------------------------------------------------- export
@@ -1211,6 +1322,7 @@ def export_columns(unit: str) -> list[Column]:
         Column("SNR", "snr"), Column("峰值", "peak"), Column("背景", "background"), Column("背景rms", "bkg_rms"),
         Column("r50_px", "r50_px"), Column("FWHM_px", "fwhm_px"), Column("a_px", "a_px"), Column("b_px", "b_px"),
         Column("theta_deg", "theta_deg"), Column("像素数", "npix"),
+        Column("HDU", "hdu"), Column("平面", "plane"), Column("孔径标志", "aperture_flags"),
     ]
 
 
@@ -1253,6 +1365,8 @@ def export_cells(row, status: tuple[str, str], in_fit: tuple[str, str]) -> list[
         number(sep.get("peak"), ".6g"), number(sep.get("background"), ".6g"), number(sep.get("rms"), ".4g"),
         number(sep.get("r50"), ".3f"), number(sep.get("fwhm"), ".3f"), number(sep.get("a"), ".3f"),
         number(sep.get("b"), ".3f"), number(sep.get("theta"), ".2f"), number(sep.get("npix"), "d"),
+        number(position.hdu if position else None, "d"), number(position.plane + 1 if position else None, "d"),
+        number(sep.get("aperture_flags"), "d"),
     ]
 
 
@@ -1279,32 +1393,50 @@ def _txt_cell(text: str, numeric: bool) -> str:
     return text
 
 
-def table_text(columns, rows, fmt: str, notes=()) -> str:
-    """The table as CSV (Chinese headers, for spreadsheets) or TXT.
-
-    TXT: aligned columns separated by spaces, English names in a ``#`` line
-    first, ``nan`` for a missing number and ``-`` for missing text, text with
-    spaces quoted, and ``notes`` as ``#`` lines after the data, so that
-    astropy.io.ascii, TOPCAT and numpy.genfromtxt all take the first line as
-    the column names.
-    """
+def write_table(stream, columns, rows, fmt: str, notes=(), progress=None) -> int:
+    """Stream CSV directly. Spool TXT cells for alignment, without recomputing measurements."""
+    count = 0
     if fmt == "csv":
-        lines = [",".join(_csv_field(c.csv) for c in columns)]
-        lines += [",".join(_csv_field(cell[0]) for cell in row) for row in rows]
-        return "\r\n".join(lines) + "\r\n"
-    table = [[c.txt for c in columns]]
-    table += [[_txt_cell(cell[1], c.numeric) for cell, c in zip(row, columns)] for row in rows]
-    widths = [max(_display_width(line[i]) for line in table) for i in range(len(columns))]
+        stream.write(",".join(_csv_field(c.csv) for c in columns) + "\r\n")
+        for count, row in enumerate(rows, 1):
+            if progress:
+                progress.pulse(f"正在导出第 {count} 行…")
+            stream.write(",".join(_csv_field(cell[0]) for cell in row) + "\r\n")
+        return count
+
+    header = [c.txt for c in columns]
+    widths = [_display_width(cell) for cell in header]
 
     def line(cells, prefix):
         padded = []
         for cell, width, column in zip(cells, widths, columns):
             space = " " * (width - _display_width(cell))
             padded.append(space + cell if column.numeric else cell + space)
-        return (prefix + "  ".join(padded)).rstrip()
-    lines = [line(table[0], "# ")] + [line(cells, "  ") for cells in table[1:]]
-    lines += [f"# {note}" for note in notes]
-    return "\n".join(lines) + "\n"
+        stream.write((prefix + "  ".join(padded)).rstrip() + "\n")
+
+    with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+t", encoding="utf-8") as spool:
+        for count, row in enumerate(rows, 1):
+            if progress:
+                progress.pulse(f"正在整理第 {count} 行…")
+            cells = [_txt_cell(cell[1], c.numeric) for cell, c in zip(row, columns)]
+            for i, cell in enumerate(cells):
+                widths[i] = max(widths[i], _display_width(cell))
+            spool.write(json.dumps(cells, ensure_ascii=False) + "\n")
+        spool.seek(0)
+        line(header, "# ")
+        for i, row in enumerate(spool, 1):
+            if progress:
+                progress.pulse(f"正在写入第 {i} / {count} 行…")
+            line(json.loads(row), "  ")
+    for note in notes:
+        stream.write(f"# {note}\n")
+    return count
+
+
+def table_text(columns, rows, fmt: str, notes=()) -> str:
+    stream = io.StringIO(newline="")
+    write_table(stream, columns, rows, fmt, notes)
+    return stream.getvalue()
 
 
 def fit_note(name: str, model: str, solution) -> str:
@@ -1313,7 +1445,7 @@ def fit_note(name: str, model: str, solution) -> str:
     unit = "arcsec" if solution.coords == "sky" else "px"
     text = f"{_ascii(name) or 'track'}: model {model}->{fitted}" if model == "auto" and fitted else \
         f"{_ascii(name) or 'track'}: model {model}"
-    text += f", {len(solution.usable)} positions in the fit"
+    text += f", {len(solution.usable) if solution.ok else 0} positions in the fit"
     if solution.outliers:
         text += f", {len(solution.outliers)} outliers"
     if solution.ok:
@@ -1330,18 +1462,19 @@ def table_notes(plugin: str, settings, extra=()) -> list[str]:
     unit = "arcsec" if settings["coords"] == "sky" else "px"
     return [
         f"AstroView Lite {plugin} export, {datetime.now():%Y-%m-%d %H:%M:%S} local time",
-        "x, y, pred_x, pred_y: FITS pixels (from 1); ra_deg, dec_deg: from each frame's own WCS (sky_source wcs) "
+        "x, y, pred_x, pred_y: FITS pixels (from 1); ra_deg, dec_deg: ICRS from each frame's own WCS (sky_source wcs) "
         "or, without one, ICRS from its alt-az pointing (sky_source altaz; az_deg, el_deg: the target's azimuth "
         f"from north through east and elevation, as the header gives the pointing); residual_{unit}: distance from "
         "the track",
-        "time, mjd: mid-exposure in the header's time scale (keywords in time_source); time is in seconds when "
+        "time, mjd: exposure time in UTC (keywords in time_source); time is in seconds when "
         "the header gives no date; missing with equal spacing (time_source index)",
         "status: click / auto (detected at the prediction) / manual (no source: the click itself) / predicted / "
         "outside (predicted centre outside this image) / crossing (shared source). "
-        "in_fit is yes, no (unticked) or outlier",
+        "in_fit is yes (used in final fit), no (unticked, unavailable or no fit) or outlier",
         "method: extract (sep.extract, then winpos) / winpos (from the prediction; peak, r50, fwhm, a, b, theta "
         "and npix are not measured); flux, flux_err, snr: SEP aperture photometry; background, bkg_rms: local",
         "read: astropy.io.ascii.read(path, format='commented_header', encoding='utf-8')",
+        "HDU is zero-based. Plane is one-based. aperture_flags: SEP sum_circle bitmask (16 = truncated aperture).",
         *extra,
     ]
 
@@ -1357,36 +1490,290 @@ def pointing_notes(service, positions) -> list[str]:
         return []
 
 
-def save_table(context, caption: str, suggested: Path, columns, rows, notes) -> Path | None:
-    """Ask where to save and write CSV or TXT by the file's extension (CSV without one)."""
+# Batch work deliberately does not ask every file for a date to decide which file to open next.
+# The file list defines adjacency. The fit and the prediction still use each visited frame's clock.
+MISS_LIMIT = 16
+
+
+class Stopped(Exception):
+    """Cancelled by the operator, a sequence change, or plugin deactivation."""
+
+
+class BatchProgress:
+    """Yield to Qt on a clock, including during setup, verification, cleanup and writing."""
+
+    def __init__(self, context, title, alive=lambda: True):
+        self.context = context
+        self.paths = context.files().paths
+        self.index = {p: i for i, p in enumerate(self.paths)}
+        self.alive = alive
+        self.dialog = QProgressDialog(title, "停止", 0, 0, context.dialog_parent())
+        self.dialog.setWindowTitle(title)
+        self.dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.dialog.setAutoClose(False)
+        self.dialog.setAutoReset(False)
+        self.dialog.setMinimumDuration(250)
+        self.next_update = 0.0
+
+    def __enter__(self):
+        self.dialog.setValue(0)
+        return self
+
+    def pulse(self, label, *, force=False):
+        now = time.monotonic()
+        if not force and now < self.next_update:
+            return
+        self.next_update = now + .05
+        self.dialog.setLabelText(label)
+        # Until the modal dialog actually appears, keep any new edits out of the current batch.
+        flags = QEventLoop.ProcessEventsFlag
+        QApplication.processEvents(flags.AllEvents if self.dialog.isVisible() else flags.ExcludeUserInputEvents)
+        if not self.alive() or self.dialog.wasCanceled():
+            raise Stopped("已停止")
+        if self.paths != self.context.files().paths:
+            raise Stopped("文件列表已改变，已停止")
+
+    def protected_inputs(self):
+        for path in self.paths:
+            self.pulse("正在核对保存位置…")
+            yield path
+
+    def __exit__(self, *_):
+        self.dialog.close()
+        self.dialog.deleteLater()
+
+
+class TrackRun(BatchProgress):
+    """Expand independently from all usable measurements, visiting each target/file pair once."""
+
+    def __init__(self, context, alive, bounds, exhaustive):
+        super().__init__(context, "跟踪移动目标", alive)
+        self.start, self.end = bounds or (1, len(self.paths))
+        self.exhaustive = exhaustive or bounds is not None
+        self.visited = self.stopped_sides = self.checked = self.outside = 0
+        self.unanchored = 0
+        self.clocks = {}
+        self.pending = {}
+
+    def contains(self, path):
+        i = self.index.get(path)
+        return i is not None and self.start <= i + 1 <= self.end
+
+    def pairs(self, targets):
+        # Heap entries are the next file in one direction, not a list of every remaining frame.
+        heap = []
+        seen = [set() for _ in targets]
+        lo, hi = max(0, self.start - 1), min(self.end, len(self.paths)) - 1
+        if lo > hi:
+            return
+        for k, target in enumerate(targets):
+            seeds = {self.index[p.path] for p in target.solution.usable if p.path in self.index}
+            inside = {i for i in seeds if lo <= i <= hi}
+            if not inside and not self.exhaustive:
+                self.unanchored += 1
+                continue
+            seen[k].update(inside)
+            for i in inside:
+                for step in (-1, 1):
+                    if lo <= i + step <= hi and i + step not in inside:
+                        heap.append((1, i + step, k, step, 0))
+            if not inside and self.exhaustive:
+                step = -1 if seeds and min(seeds) > hi else 1
+                heap.append((1, lo if step == 1 else hi, k, step, 0))
+        heapq.heapify(heap)
+        while heap:
+            distance, i, k, step, misses = heapq.heappop(heap)
+            target = targets[k]
+            if i in seen[k] or not target.solution.ok:
+                continue
+            seen[k].add(i)
+            path = self.paths[i]
+            self.visited += 1
+            self.pulse(f"已检查 {self.visited} 个位置 · 第 {i + 1} / {len(self.paths)} 帧 · {path.name}")
+            if path not in target.positions and path not in target.dismissed:
+                yield target, path
+            held = target.positions.get(path)
+            misses = 0 if held is not None and held.use else misses + 1
+            j = i + step
+            if lo <= j <= hi and j not in seen[k]:
+                if not self.exhaustive and misses >= MISS_LIMIT:
+                    self.stopped_sides += 1
+                else:
+                    heapq.heappush(heap, (distance + 1, j, k, step, misses))
+
+    def should_refit(self, target):
+        # Small tracks update per hit. Amortize full least squares on a long, well-sampled arc.
+        count = self.pending.get(target, 0) + 1
+        if count >= min(64, max(1, len(target.positions) // 32)):
+            self.pending[target] = 0
+            return True
+        self.pending[target] = count
+        return False
+
+    def fit(self, target, time_of, settings):
+        # Only intermediate fits reuse times, keyed by the version that supplied the pixels.
+        # Initial and final fits validate every measurement against disk.
+        def clock(path):
+            if path not in target.positions:
+                return time_of(path)
+            p = target.positions[path]
+            key = (path, p.hdu, p.file_stamp)
+            if key not in self.clocks:
+                self.clocks[key] = time_of(path)
+            return self.clocks[key]
+
+        return solve(target.positions, self.paths, clock, settings, index=self.index, progress=self)
+
+    def summary(self):
+        if self.unanchored:
+            return f" · {self.unanchored} 个目标在当前序列没有起点，请补点或指定帧号"
+        if self.stopped_sides:
+            return f" · 连续 {MISS_LIMIT} 帧未命中，已停止向外扩展。远处再入画可补点或选全序列"
+        return ""
+
+
+def refresh_after_stop(tracker, alive):
+    """Keep partial detections consistent even if Stop interrupted a refit."""
+    if alive():
+        with BatchProgress(tracker.context, "正在更新已测位置", alive) as progress:
+            progress.dialog.setCancelButton(None)
+            try:
+                tracker.refresh(progress=progress)
+            except Stopped:
+                # A file-list change already schedules a refresh in the viewer.
+                pass
+
+
+class BatchControls(QWidget):
+    """One-based inclusive file numbers, shared by both track editors."""
+
+    def __init__(self, tracker, parent):
+        super().__init__(parent)
+        self.tracker = tracker
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.mode = QComboBox()
+        self.mode.addItem("自动扩展", "auto")
+        self.mode.addItem("指定帧号", "range")
+        self.mode.addItem("全序列", "all")
+        self.mode.setToolTip(f"自动从各目标的已测帧向前后扩展，每个方向连续 {MISS_LIMIT} 帧未命中就停止。"
+                             "可能隔很久再次入画时，补标一个位置或选择指定帧号、全序列。")
+        self.first, self.last = QSpinBox(), QSpinBox()
+        self.to = QLabel("至")
+        self.hint = QLabel(f"连续 {MISS_LIMIT} 帧未命中即停")
+        self.empty = QCheckBox("导出时包含无位置帧")
+        self.empty.setToolTip("默认只导出有位置的帧。勾选后生成范围内的完整帧表，含预测、视场外和空行，耗时较长。")
+        for widget in (QLabel("范围"), self.mode, self.first, self.to, self.last, self.hint):
+            layout.addWidget(widget)
+        layout.addStretch(1)
+        layout.addWidget(self.empty)
+        self.mode.currentIndexChanged.connect(self.changed)
+        self.first.valueChanged.connect(lambda n: self.last.setValue(max(n, self.last.value())))
+        self.last.valueChanged.connect(lambda n: self.first.setValue(min(n, self.first.value())))
+        self._paths = None
+        self.sync()
+        self.changed()
+
+    def sync(self):
+        paths = self.tracker._fit_paths
+        if self._paths == paths:
+            return
+        self._paths = paths
+        for box in (self.first, self.last):
+            box.setRange(1, max(1, len(paths)))
+        self.first.setValue(1)
+        self.last.setValue(max(1, len(paths)))
+        self.mode.setCurrentIndex(0)
+        self.empty.setChecked(False)
+
+    def changed(self):
+        mode = self.mode.currentData()
+        for widget in (self.first, self.to, self.last):
+            widget.setVisible(mode == "range")
+        self.hint.setVisible(mode != "range")
+        self.hint.setText(f"连续 {MISS_LIMIT} 帧未命中即停" if mode == "auto" else "逐帧检查，不自动停止")
+        self.parent().track_button.setText("跟踪全部帧" if mode == "all" else "跟踪目标")
+
+    def bounds(self):
+        if self.mode.currentData() == "range":
+            return self.first.value(), self.last.value()
+        return None
+
+    def track(self):
+        self.tracker.track_all(bounds=self.bounds(), exhaustive=self.mode.currentData() == "all")
+
+    def export(self):
+        self.tracker.export_table(bounds=self.bounds(), include_empty=self.empty.isChecked())
+
+
+def export_paths(positions, paths, index, bounds, include_empty):
+    """Preserve original file numbers. Only the diagnostic table visits unmeasured files."""
+    first, last = bounds or (1, len(paths))
+    if include_empty:
+        for i in range(max(0, first - 1), min(len(paths), last)):
+            yield paths[i], i + 1
+    else:
+        for i in sorted(index[p] for p in positions if p in index):
+            if first <= i + 1 <= last:
+                yield paths[i], i + 1
+    if bounds is None:
+        for path in positions:
+            if path not in index:
+                yield path, None
+
+
+def save_table(context, caption: str, suggested: Path, columns=(), rows=(), notes=(), *,
+               prepare=None, alive=lambda: True) -> Path | None:
+    """Ask for a destination before fitting, reading any rows, or opening a temporary file."""
     target = context.ask_save_path(caption, suggested, EXPORT_FILTER)
     if target is None:
         return None
-    if not target.suffix:
+    from astroview_lite.plugin_api import atomic_output
+    appended = not target.suffix
+    if appended:
         target = target.with_suffix(".csv")
-    fmt = "txt" if target.suffix.lower() == ".txt" else "csv"
+    if target.suffix.lower() not in (".csv", ".txt"):
+        context.toast("请使用 .csv 或 .txt 扩展名")
+        return None
+    fmt = target.suffix[1:].lower()
     try:
-        if fmt == "csv":
-            target.write_text(table_text(columns, rows, "csv"), encoding="utf-8-sig", newline="")
-        else:
-            target.write_text(table_text(columns, rows, "txt", notes), encoding="utf-8", newline="")
-    except OSError as exc:
+        with BatchProgress(context, caption, alive) as progress:
+            progress.pulse("正在准备导出…")
+            if prepare:
+                columns, rows, notes = prepare(progress)
+            with atomic_output(target, protected=progress.protected_inputs(), appended=appended) as temp:
+                with temp.open("w", encoding="utf-8-sig" if fmt == "csv" else "utf-8", newline="") as stream:
+                    count = write_table(stream, columns, rows, fmt, notes, progress)
+                if not count:
+                    raise ValueError("所选范围内没有可导出的位置")
+                progress.pulse(f"已写入 {count} 行…", force=True)
+    except Stopped as exc:
+        context.toast(f"{exc}，未保存导出文件")
+        return None
+    except (OSError, ValueError) as exc:
         context.toast(f"无法写入 {target.name}：{exc}")
         return None
-    context.toast(f"已导出 {target.name}")
+    context.toast(f"已导出 {count} 行到 {target.name}")
     return target
 
 
 # --------------------------------------------------------------- the plugin
 
-class MovingTargetTracker:
+class MovingTargetTracker(QObject):
     """One track per window: its positions, the fitted model, overlays, HUD and panel."""
 
+    time_rules_changed = Signal()
+    pointing_rules_changed = Signal()
+
     def __init__(self, context, centroid):
+        super().__init__(context.dialog_parent())
         self.context = context
         self.centroid = centroid
         self.settings = self._read_settings()
         self.positions: dict[Path, Position] = {}
+        self.force_index = False
+        self.disabled = False
+        self.busy = False
         self.dismissed: set[Path] = set()  # files whose target the user removed: not detected again
         self.headers = HeaderCache(self.pointing_service)
         self.solution: Solution | None = None
@@ -1412,6 +1799,10 @@ class MovingTargetTracker:
             context.on_plugins_changed(self._plugins_changed)
         self.refresh()
         unsubscribe = centroid.subscribe_picks(self._on_sep_pick)
+        if hasattr(context, "on_disable"):
+            context.on_disable(unsubscribe)
+            context.on_disable(lambda: setattr(self, "disabled", True))
+            context.on_disable(lambda: self.panel.close() if self.panel else None)
         parent = context.dialog_parent()
         if parent is not None:
             parent.destroyed.connect(unsubscribe)
@@ -1433,6 +1824,12 @@ class MovingTargetTracker:
             return
         self.settings = updated
         self.context.set_setting(SETTINGS_KEY, json.dumps(updated))
+        if changed & TIME_KEYS:
+            self.force_index = False
+            if self.multi is not None:
+                for target in self.multi.targets:
+                    target.force_index = False
+            self.time_rules_changed.emit()
         if self.multi_active:  # the settings are shared: multi_target applies them to its targets
             self.hud_action.setChecked(updated["hud"])
             self.multi.settings_changed(changed)
@@ -1450,20 +1847,21 @@ class MovingTargetTracker:
 
     # --------------------------------------------------------------- frames
     def _hdu_of(self, path: Path) -> int | None:
-        position = self.positions.get(path)
+        position = self.positions.get(path) or next(iter(self.positions.values()), None)
         if position is not None:
             return position.hdu
         frame = self.context.frame()
         if frame is not None and frame.is_fits:
             return frame.hdu
-        return next((p.hdu for p in self.positions.values()), None)
+        return None
 
     def frame_time(self, path: Path) -> FrameTime:
         return frame_time(self.headers.cards(path, self._hdu_of(path)), self.settings)
 
     def wcs_of(self, path: Path):
         frame = self.context.frame()
-        if frame is not None and frame.path == path and frame.is_fits and frame.wcs is not None:
+        if (frame is not None and frame.path == path and frame.is_fits and frame.wcs is not None
+                and matches_plane(self.positions, frame)):
             return frame.wcs
         return self.headers.wcs(path, self._hdu_of(path))
 
@@ -1488,17 +1886,28 @@ class MovingTargetTracker:
         """What predictions on ``frame`` need: its WCS on the sky, nothing in pixels (saves deriving one)."""
         return self.frame_wcs(frame) if self.settings["coords"] == "sky" else None
 
-    def _solve(self) -> Solution:
-        self._fit_paths = self.context.files().paths
-        return solve(self.positions, self._fit_paths, self.frame_time, self.settings)
+    def _solve(self, progress=None) -> Solution:
+        self._fit_paths = progress.paths if progress else self.context.files().paths
+        removed = discard_replaced(self.positions, progress=progress)
+        if removed:
+            self.context.toast(f"文件已变化，移除 {removed} 个失效位置")
+        settings = {**self.settings, "time_mode": "index"} if self.force_index else self.settings
+        return solve(self.positions, self._fit_paths, self.frame_time, settings,
+                     index=progress.index if progress else None, progress=progress)
 
     def prediction(self, path: Path) -> Prediction | None:
-        return self.headers.prediction(self.solution, path, self._hdu_of(path), frame=self.context.frame())
+        frame = self.context.frame()
+        if frame is not None and frame.path == path and not matches_plane(self.positions, frame):
+            return None
+        return self.headers.prediction(self.solution, path, self._hdu_of(path), frame=frame)
 
     def search_radius(self, prediction: Prediction) -> float:
         return search_radius(prediction, self.settings["radius"])
 
-    def _set_world(self, position: Position, wcs) -> Position:
+    def bind_measurement(self, position: Position, wcs) -> Position:
+        frame = self.context.frame()
+        position.file_stamp = (getattr(frame, "file_stamp", None) if frame is not None and frame.path == position.path
+                               else file_stamp(position.path))
         return set_world(position, wcs)
 
     def update_world(self, positions) -> int:
@@ -1550,7 +1959,7 @@ class MovingTargetTracker:
     def mark(self, x: float, y: float) -> Position | None:
         """Record the target near pixel (x, y) of the frame shown."""
         frame = self.context.frame()
-        if frame is None or not frame.is_fits or frame.data is None:
+        if self.disabled or frame is None or not frame.is_fits or frame.data is None:
             return None
         result = self.centroid.measure_current(x, y)
         return self._record_mark(frame, result) if result is not None else None
@@ -1559,14 +1968,17 @@ class MovingTargetTracker:
         if not self.multi_active and self.settings["link_sep_picks"] and result is not None and result.ok:
             self._record_mark(frame, result)
 
-    def _record_mark(self, frame, result) -> Position:
+    def _record_mark(self, frame, result) -> Position | None:
+        if not matches_plane(self.positions, frame):
+            self.context.toast("当前 HDU 或平面与轨迹不一致，请新建轨迹或目标")
+            return None
         if result.ok:
             position = Position(frame.path, result.x, result.y, "click", hdu=frame.hdu, plane=frame.plane,
                                 radius=result.radius(), snr=result.snr, r50=result.r50, sep=sep_values(result))
         else:
             position = Position(frame.path, *result.click, "manual", hdu=frame.hdu, plane=frame.plane)
             self.context.toast(f"未找到源，按单击位置记录（{result.reason}）")
-        self.positions[frame.path] = self._set_world(position, self.frame_wcs(frame))
+        self.positions[frame.path] = self.bind_measurement(position, self.frame_wcs(frame))
         self.dismissed.discard(frame.path)
         self.refresh()
         return position
@@ -1588,6 +2000,7 @@ class MovingTargetTracker:
         return removed
 
     def new_track(self) -> None:
+        self.force_index = False
         self.positions.clear()
         self.dismissed.clear()
         self.refresh()
@@ -1614,7 +2027,7 @@ class MovingTargetTracker:
         result = found.result
         position = Position(path, result.x, result.y, "auto", hdu=hdu, plane=plane,
                             radius=result.radius(), snr=result.snr, r50=result.r50, sep=sep_values(result))
-        return self._set_world(position, wcs)
+        return self.bind_measurement(position, wcs)
 
     def _preview(self) -> Search | None:
         """With winpos re-detection on: the search on the frame shown when it has no position.
@@ -1645,6 +2058,7 @@ class MovingTargetTracker:
         return found
 
     def _frame_changed(self) -> None:
+        discard_replaced(self.positions, self.context.frame())
         if self.multi_active:
             self._stand_down()
             return
@@ -1712,6 +2126,7 @@ class MovingTargetTracker:
             positions, dismissed = carried if carried is not None else ({}, set())
             self.positions = {path: copy_position(p) for path, p in positions.items()}
             self.dismissed = set(dismissed)
+            self.force_index = bool(carried and self.multi.linked and self.multi.linked.force_index)
             self.refresh()
             if reopen:
                 self.open_panel()
@@ -1721,91 +2136,87 @@ class MovingTargetTracker:
         if self.multi is not None and not self.multi.alive() and self.settings["multi"]:
             self.refresh()  # multi_target was switched off: show the single track again
 
-    def track_all(self) -> tuple[int, int]:
-        """Detect the target on every file without one, nearest in time to the positions first."""
-        removed = self.headers.drop_outside_detections(self.positions)
-        if removed:
-            self.refresh()
-        self.solution = self._solve()
-        if not self.solution.ok:
-            self.context.toast(self.solution.reason or "还不能预测")
+    def track_all(self, *, bounds=None, exhaustive=False) -> tuple[int, int]:
+        """Follow the measured arc in both directions, or check an explicit inclusive frame range."""
+        if self.disabled or self.busy:
             return 0, 0
         frame = self.context.frame()
-        if frame is not None and frame.is_fits:
-            hdu, plane = frame.hdu, frame.plane
-        else:
-            hdu, plane = next((p.hdu for p in self.positions.values()), None), 0
-        todo = dict.fromkeys(p for p in self.context.files().paths if p not in self.positions and p not in self.dismissed)
-        if not todo:
-            self.context.toast("所有帧都已有目标位置")
+        if frame is not None and frame.is_fits and not matches_plane(self.positions, frame):
+            self.context.toast("请切回轨迹所在的 HDU 和平面再检测")
             return 0, 0
-        self.headers.prefetch(todo, hdu)  # alt-az WCS of every frame in one Astropy call
-        progress = QProgressDialog("正在逐帧检测移动目标…", "停止", 0, len(todo), self.context.dialog_parent())
-        progress.setWindowTitle(TITLE)
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setMinimumDuration(400)
-        found = checked = outside = 0
-        total = len(todo)
-        ordered_for = None
+        checked = outside = unreadable = removed = 0
+        original_count = len(self.positions)
+        added = {}
+        stopped = ""
+        self.busy = True
         try:
-            while todo and self.solution.ok:
-                # Skipped frames do not change the fit. Read their times only once per fit.
-                if self.solution is not ordered_for:
-                    ordered_for = self.solution
-                    anchors = [self.solution.time_of(p.path) for p in self.solution.usable]
-
-                    def gap(path):
-                        t = self.solution.time_of(path)
-                        return min(abs(t - a) for a in anchors) if t is not None else math.inf
-
-                    order = iter(sorted(todo, key=gap))
-                path = next(order)
-                del todo[path]
-                progress.setLabelText(f"正在检查 {path.name}（已找到 {found} 帧）")
-                progress.setValue(total - len(todo) - 1)
-                QApplication.processEvents()
-                if progress.wasCanceled():
-                    break
-                prediction = self.headers.prediction(self.solution, path, hdu)
-                if prediction is None:
-                    continue
-                if prediction.outside:
-                    outside += 1
-                    continue
-                try:
-                    data, used_hdu = read_plane(path, hdu, plane)
-                except Exception as exc:
-                    LOG.info("跳过 %s：%s", path, exc)
-                    continue
-                if not in_image(data.shape, prediction.x, prediction.y):
-                    outside += 1
-                    continue
-                wcs = self.headers.wcs(path, used_hdu) if self.settings["coords"] == "sky" else None
-                checked += 1
-                position = self._detect(path, data, wcs, used_hdu, plane, prediction)
-                if position is not None:
-                    if wcs is None:
-                        self._set_world(position, self.headers.wcs(path, used_hdu))
-                    self.positions[path] = position
-                    found += 1
-                    self.solution = self._solve()
+            with TrackRun(self.context, lambda: not self.disabled, bounds, exhaustive) as run:
+                run.pulse("正在检查实测帧…")
+                removed = self.headers.drop_outside_detections(self.positions, progress=run)
+                self.solution = self._solve(run)
+                if not self.solution.ok:
+                    self._display_solution()
+                    self.context.toast(self.solution.reason or "还不能预测")
+                    return 0, 0
+                first = self.solution.usable[0]
+                hdu, plane = first.hdu, first.plane
+                settings = {**self.settings, "time_mode": "index"} if self.force_index else self.settings
+                for _, path in run.pairs([self]):
+                    stamp = file_stamp(path)
+                    prediction = self.headers.prediction(self.solution, path, hdu)
+                    if prediction is None:
+                        continue
+                    if prediction.outside:
+                        outside += 1
+                        continue
+                    try:
+                        data, used_hdu = read_plane(path, hdu, plane)
+                    except Exception as exc:
+                        unreadable += 1
+                        LOG.info("跳过 %s：%s", path, exc)
+                        continue
+                    if not in_image(data.shape, prediction.x, prediction.y):
+                        outside += 1
+                        continue
+                    wcs = self.headers.wcs(path, used_hdu) if self.settings["coords"] == "sky" else None
+                    checked += 1
+                    position = self._detect(path, data, wcs, used_hdu, plane, prediction)
+                    if position is not None:
+                        if wcs is None:
+                            set_world(position, self.headers.wcs(path, used_hdu))
+                        if stamp is None or file_stamp(path) != stamp:
+                            unreadable += 1
+                            continue
+                        position.file_stamp = stamp
+                        self.positions[path] = added[path] = position
+                        if run.should_refit(self):
+                            self.solution = run.fit(self, self.frame_time, settings)
+                self.refresh(progress=run)
+        except Stopped as exc:
+            stopped = str(exc)
+            if added or len(self.positions) != original_count:
+                refresh_after_stop(self, lambda: not self.disabled)
         finally:
-            progress.setValue(total)
-            progress.close()
-            progress.deleteLater()
-        self.refresh()
+            self.busy = False
+        found = sum(self.positions.get(p) is value for p, value in added.items())
         note = f"，视场外跳过 {outside} 帧" if outside else ""
+        if unreadable:
+            note += f"，缺少平面或无法读取 {unreadable} 帧"
         if removed:
             note += f"，移除 {removed} 个越界自动位置"
-        self.context.toast(f"检测到 {found} 帧（搜索了 {checked} 帧{note}）")
+        suffix = f" · {stopped}" if stopped else run.summary()
+        self.context.toast(f"检测到 {found} 帧（搜索了 {checked} 帧{note}）{suffix}")
         return found, checked
 
     # ------------------------------------------------------------- display
-    def refresh(self) -> None:
+    def refresh(self, *, progress=None) -> None:
         if self.multi_active:
             self._stand_down()
             return
-        self.solution = self._solve()
+        self.solution = self._solve(progress)
+        self._display_solution()
+
+    def _display_solution(self):
         self.preview = self._preview()
         self._draw()
         self._update_hud()
@@ -1814,10 +2225,9 @@ class MovingTargetTracker:
 
     def _track_points(self, frame) -> list[tuple[float, float]]:
         solution = self.solution
-        sequence = self.context.files().paths
         times = [solution.time_of(p.path) for p in solution.usable]
-        for path in (sequence[:1] + sequence[-1:]) + ((frame.path,) if frame is not None else ()):
-            t = solution.time_of(path)
+        if frame is not None:
+            t = solution.time_of(frame.path)
             if t is not None:
                 times.append(t)
         start, stop = min(times), max(times)
@@ -1855,7 +2265,7 @@ class MovingTargetTracker:
             return
         overlay = self.context.overlay()
         overlay.clear()
-        if not frame.is_fits:
+        if not frame.is_fits or not matches_plane(self.positions, frame):
             return
         solution = self.solution
         wcs = self.fit_wcs(frame)
@@ -1903,6 +2313,9 @@ class MovingTargetTracker:
         if frame is None:
             rows.append(("本帧", "没有图像"))
             return rows
+        if not matches_plane(self.positions, frame):
+            rows.append(("本帧", "轨迹位于其他 HDU 或平面"))
+            return rows
         position = self.positions.get(frame.path)
         prediction = self.prediction(frame.path)
         if position is not None:
@@ -1949,10 +2362,6 @@ class MovingTargetTracker:
             return KIND_TEXT[position.kind] + "（离群，未参与拟合）"
         return KIND_TEXT[position.kind]
 
-    def _in_fit_text(self, position: Position) -> str:
-        key = self.status_key(position)
-        return {"excluded": "否", "outlier": "离群"}.get(key, "是")
-
     def _update_hud(self) -> None:
         self.hud.set_visible(self.settings["hud"] and bool(self.positions))
         if self.positions:
@@ -1982,7 +2391,7 @@ class MovingTargetTracker:
 
     def table_row(self, path: Path, number: int | None) -> Row:
         solution = self.solution
-        time = self.frame_time(path) if self.settings["time_mode"] != "index" else None
+        time = self.frame_time(path) if not self.force_index and self.settings["time_mode"] != "index" else None
         position = self.positions.get(path)
         prediction = self.prediction(path)
         residual = solution.residuals.get(path) if solution.residuals and position is not None else None
@@ -1992,43 +2401,58 @@ class MovingTargetTracker:
         paths, listed = self.table_paths()
         return [self.table_row(path, i + 1 if i < listed else None) for i, path in enumerate(paths)]
 
-    def export_rows(self) -> tuple[list[Column], list]:
-        """Columns and (CSV, TXT) cells of every row of the table."""
+    def _export(self, *, bounds=None, include_empty=False, progress=None):
+        self.solution = self._solve(progress)
+        index = progress.index if progress else {p: i for i, p in enumerate(self._fit_paths)}
         columns = export_columns("arcsec" if self.solution.coords == "sky" else "px")
-        rows = []
-        for row in self.rows():
+        paths = export_paths(self.positions, self._fit_paths, index, bounds, include_empty)
+        return columns, self._export_cells(paths)
+
+    def _export_cells(self, paths):
+        flags = self.solution.fit_flags()
+        for path, number in paths:
+            row = self.table_row(path, number)
             position = row.position
             if position is not None:
-                key = self.status_key(position)
                 status = (self.status_text(position), STATUS_CODE[position.kind])
-                in_fit = (self._in_fit_text(position), {"excluded": "no", "outlier": "outlier"}.get(key, "yes"))
+                in_fit = flags.get(position.path, ("否", "no"))
             else:
                 status = row.prediction.export_status if row.prediction else ("", "")
                 in_fit = ("", "")
-            rows.append(export_cells(row, status, in_fit))
-        return columns, rows
+            yield export_cells(row, status, in_fit)
+
+    def export_rows(self, **options) -> tuple[list[Column], list]:
+        columns, rows = self._export(**options)
+        return columns, list(rows)
 
     def export_notes(self) -> list[str]:
-        return table_notes("moving_target 1.5.2", self.settings,
+        return table_notes("moving_target 1.5.5", self.settings,
                            [fit_note("track", self.settings["model"], self.solution)]
                            + pointing_notes(self.pointing_service(), self.positions.values()))
 
-    def csv_text(self) -> str:
-        return table_text(*self.export_rows(), "csv")
+    def csv_text(self, **options) -> str:
+        return table_text(*self._export(**options), "csv")
 
-    def txt_text(self) -> str:
-        columns, rows = self.export_rows()
-        return table_text(columns, rows, "txt", self.export_notes())
+    def txt_text(self, **options) -> str:
+        return table_text(*self._export(**options), "txt", self.export_notes())
 
-    def export_table(self) -> Path | None:
-        """Save the table as CSV or TXT, by the extension chosen."""
+    def export_table(self, *, bounds=None, include_empty=False) -> Path | None:
+        if self.disabled or self.busy:
+            return None
         if not self.positions:
             self.context.toast("轨迹中还没有目标位置")
             return None
         first = next(iter(self.positions))
-        columns, rows = self.export_rows()
-        return save_table(self.context, "导出移动目标", first.parent / "moving_target.csv", columns, rows,
-                          self.export_notes())
+
+        def prepare(progress):
+            return (*self._export(bounds=bounds, include_empty=include_empty, progress=progress), self.export_notes())
+
+        self.busy = True
+        try:
+            return save_table(self.context, "导出移动目标", first.parent / "moving_target.csv",
+                              prepare=prepare, alive=lambda: not self.disabled)
+        finally:
+            self.busy = False
 
     export_csv = export_table  # the name before TXT export (1.3.0)
 
@@ -2274,8 +2698,10 @@ class TrackPanel(QDialog):
 
         buttons = QHBoxLayout()
         self.delete_button = QPushButton("删除所选目标", self)
-        self.track_button = QPushButton("跟踪全部帧", self)
-        self.track_button.setToolTip("不翻页，按时间由近及远逐帧在预测处检测，检测到的位置加入拟合")
+        self.track_button = QPushButton("跟踪目标", self)
+        self.track_button.setToolTip("按文件序号从已测位置向两侧搜索。指定帧号或全序列可跨过长时间未命中的区段。")
+        self.batch = BatchControls(tracker, self)
+        root.addWidget(self.batch)
         self.export_button = QPushButton("导出…", self)
         self.export_button.setToolTip("保存为 CSV（Excel 等表格软件）或 TXT（空格分隔，可用 astropy、TOPCAT 读取），按扩展名区分")
         self.new_button = QPushButton("新轨迹", self)
@@ -2302,8 +2728,8 @@ class TrackPanel(QDialog):
         self.radius_spin.valueChanged.connect(self._controls_changed)
         self.table.doubleClicked.connect(self._double_clicked)
         self.delete_button.clicked.connect(self.delete_selected)
-        self.track_button.clicked.connect(tracker.track_all)
-        self.export_button.clicked.connect(tracker.export_table)
+        self.track_button.clicked.connect(self.batch.track)
+        self.export_button.clicked.connect(self.batch.export)
         self.new_button.clicked.connect(self.new_track)
         self.mode_button.clicked.connect(lambda: tracker.set_multi(True))
         self.close_button.clicked.connect(self.close)
@@ -2375,6 +2801,7 @@ class TrackPanel(QDialog):
             self.note_label.setText("\n".join(notes))
             self.note_label.setVisible(bool(notes))
             self.note_label.setStyleSheet("color: #e0a040;" if solution.notes else "color: #888888;")
+            self.batch.sync()
             self.track_button.setEnabled(solution.ok)
             self.mode_button.setVisible(tracker.multi is not None and tracker.multi.alive())
             self._refresh_table()
@@ -2473,6 +2900,8 @@ def register(context):
     methods = ("measure_at", "refine_at", "measure_current", "subscribe_picks")
     if not all(callable(getattr(centroid, name, None)) for name in methods):
         raise RuntimeError("需要 sep_centroid 1.5.0 或更新")
+    if not hasattr(context, "on_disable"):
+        raise RuntimeError("需要 AstroView Lite 0.3.9 或更新")
     tracker = MovingTargetTracker(context, centroid)
     context.provide("moving_target", tracker)
     context.provide("moving_target_model", sys.modules[__name__])  # the trajectory model, for multi_target

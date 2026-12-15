@@ -1,0 +1,9 @@
+{
+  "id": "auto_detect",
+  "name": "自动检测移动目标",
+  "version": "1.0.1",
+  "api_version": 1,
+  "module": "auto_detect",
+  "requires": ["sep_base", "moving_target", "multi_target"],
+  "description": "按 Ctrl+M 扫描 FITS 序列，无需标点。用 SEP 提取点源，配准后搜索近似匀速直线运动的候选轨迹。支持逐帧复核、导出 CSV 和将实测位置加入多目标。需要 AstroView Lite 0.3.9、移动目标 1.5.4 和多目标轨迹 1.2.4 或更新。"
+}

@@ -1,8 +1,8 @@
 {
   "id": "png_export",
   "name": "导出显示图像",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "api_version": 1,
   "module": "png_export",
-  "description": "把屏幕上的图像按当前拉伸、范围、反色、对比度和亮度导出为全分辨率 PNG（不含光标与界面叠加）。"
+  "description": "按 Ctrl+E 预览并导出全分辨率 PNG、EPS 或 FITS。可逐项勾选当前标记、轨迹、文字、HUD 和画布提示，FITS 可另保留原始像素。扩展图像的主头观测信息需主程序 0.3.9 或更新。"
 }

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -112,6 +113,9 @@ class OrderAndRangeTests(unittest.TestCase):
             reader = st.TimeReader(mock.Mock(service=mock.Mock(side_effect=LookupError)))
             self.assertEqual(reader.time(dated, 0).source, "DATE-OBS")
             self.assertEqual(reader.rules_text(), "DATE-OBS（未安装移动目标插件）")
+            pair = write(Path(folder) / "c.fits", frame(2), BASE, exposure=None,
+                         DATE_END=(BASE + timedelta(seconds=20)).isoformat())
+            self.assertEqual(reader.time(pair, 0).interval(), (found.t, found.t + 10, found.t + 20))
 
 
 class StackingTests(unittest.TestCase):
@@ -181,6 +185,42 @@ class StackingTests(unittest.TestCase):
         pedestal[0, 2, 2] += 500.0  # outlier must be clipped despite 1e7 pedestal
         cleaned, _ = st.clipped_mean(pedestal, 3.0)
         self.assertAlmostEqual(float(cleaned[2, 2]), float(np.mean(pedestal[1:, 2, 2])), delta=0.5)
+
+    def test_median_and_coverage_use_the_same_finite_pixels(self):
+        values = [[1, 1, np.inf, np.nan], [3, 3, -np.inf, 9], [np.inf, -np.inf, np.nan, np.inf]]
+        paths = [write(self.dir / f"{i}.fits", np.array([row], np.float32)) for i, row in enumerate(values)]
+        result = st.stack_frames(paths, 0, 0, "median")
+        np.testing.assert_equal(result.data, [[2, 2, np.nan, 9]])
+        self.assertEqual((result.coverage, result.nan_pixels), ((0, 2), 1))
+
+    def test_clipping_does_not_depend_on_a_neighbour_in_the_same_tile(self):
+        # At pixel zero the median retains 3 but the next (mean) pass rejects it. The
+        # neighbouring cosmic ray must not be what decides whether that pass occurs.
+        block = np.array([[0, 0, 0, 1, 1, 1, 3], [0, 0, 0, 1, 1, 1, 100]], np.float32).T.copy()[:, None, :]
+        for budget in (1, st.MEMORY_BUDGET):
+            values, count = st.clipped_mean(block, 2, budget=budget)
+            np.testing.assert_equal(values, [[.5, .5]])
+            np.testing.assert_equal(count, [[6, 6]])
+
+    def test_clipping_scratch_fits_budget_with_and_without_nans(self):
+        # Scale the production block down. Include the input, output and all NumPy temporaries.
+        budget = 16 * 1024**2
+        for nan in (False, True):
+            with self.subTest(nan=nan):
+                tracemalloc.start()
+                try:
+                    block = np.full((16, 128, 256), 1e7, np.float32)
+                    block[0, 0, 0] = np.nan if nan else 1e7
+                    block[1, 0, 1] += 500
+                    block[2, 0, 1] -= 2
+                    block[3:10, 0, 1] += 1
+                    mean, count = st.clipped_mean(block, 3, budget=budget)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLessEqual(peak, budget)
+                self.assertEqual(count[0, 0], 15 if nan else 16)
+                self.assertLess(mean[0, 1], 1e7 + 1)
 
     def test_skipped_frames_cubes_and_stopping(self):
         paths = self.frames(3)
@@ -374,6 +414,94 @@ class PanelTests(unittest.TestCase):
                 run_stack.assert_not_called()
         finally:
             self.tool._stacking = False
+
+    def test_time_mode_updates_open_panel_and_header_uses_only_active_exposure(self):
+        d = self.dir / "order"
+        a, b, c = [write(d / f"{i}.fits", frame(i, value=v), BASE + timedelta(seconds=30*i), exposure=10.,
+                         MYEXP=100., MYTIME=(BASE + timedelta(seconds=30*j)).isoformat())
+                   for i, (v, j) in enumerate(((1, 0), (3, 2), (9, 1)))]
+        self.open(d)
+        self.tool.open_panel()
+        panel = self.tool.panel
+        panel.count_spin.setValue(2)
+        self.assertEqual(panel.selection, [a, b])
+        single = self.host.service("moving_target")
+        single.update_settings({"time_mode": "key", "time_key": "MYTIME", "exposure_key": "MYEXP"})
+        self.assertEqual(panel.selection, [a, c])
+        self.assertIn("指定关键字", panel.where_label.text())
+        result = panel.stack()
+        self.assertEqual((result.used, result.data.mean(), result.header["EXPTOTAL"]), ([a, c], 5, 200))
+        single.update_settings({"time_mode": "auto"})
+        self.assertEqual(panel.selection, [a, b])
+        header = fits.getheader(panel.stack().temp_path)
+        self.assertEqual((header["EXPTIME"], header["EXPTOTAL"]), (10, 20))
+        self.assertEqual(header["DATE-OBS"], "2026-03-01T20:00:00.000")
+        self.assertEqual(header["DATE-END"], "2026-03-01T20:00:40.000")
+
+    def test_silent_time_change_requires_confirmation_of_new_range(self):
+        paths = write_sequence(self.dir / "seq", 3)
+        self.open(self.dir / "seq")
+        self.go(paths[0])
+        self.tool.open_panel()
+        panel = self.tool.panel
+        panel.count_spin.setValue(2)
+        self.assertEqual(panel.selection, paths[:2])
+        stamp = paths[1].stat().st_mtime_ns
+        fits.setval(paths[1], "DATE-OBS", value=(BASE + timedelta(minutes=5)).isoformat())
+        os.utime(paths[1], ns=(stamp + 2_000_000_000,) * 2)
+        self.assertIsNone(panel.stack())
+        self.assertFalse(self.opened)
+        self.assertEqual(panel.selection, [paths[0], paths[2]])
+        self.assertEqual(panel.stack().used, panel.selection)
+
+    def test_time_snapshot_survives_rule_change_during_stack(self):
+        paths = write_sequence(self.dir / "seq", 3)
+        self.open(self.dir / "seq")
+        self.go(paths[0])
+        self.tool.open_panel()
+        tracker = self.host.service("moving_target")
+        module = sys.modules[type(self.tool).__module__]
+        original = module.stack_frames
+
+        def change_during_read(*args, **kwargs):
+            tracker.update_settings({"time_mode": "index"})
+            return original(*args, **kwargs)
+
+        with mock.patch.object(module, "stack_frames", change_during_read):
+            result = self.tool.panel.stack()
+        self.assertEqual(result.used, paths)
+        self.assertEqual(result.header["DATE-AVG"], "2026-03-01T20:01:15.000")
+        self.assertFalse(self.tool.panel.ordering.by_time)
+
+    def test_stack_uses_known_bounds_and_does_not_invent_missing_ones(self):
+        for mode in ("pair", "start", "mid", "end"):
+            with self.subTest(mode=mode):
+                paths = []
+                for i in range(2):
+                    start = BASE + timedelta(minutes=i)
+                    cards = {}
+                    if mode in ("pair", "end"):
+                        cards["DATE_END"] = (start + timedelta(seconds=20)).isoformat()
+                    if mode == "mid":
+                        cards["DATE_AVG"] = (start + timedelta(seconds=10)).isoformat()
+                    paths.append(write(self.dir / mode / f"{i}.fits", frame(i),
+                                       start if mode in ("pair", "start") else None, exposure=None, **cards))
+                self.open(self.dir / mode)
+                header = fits.getheader(self.tool.stack(paths).temp_path)
+                if mode in ("pair", "start"):
+                    self.assertEqual(header["DATE-BEG"], "2026-03-01T20:00:00.000")
+                else:
+                    self.assertNotIn("DATE-BEG", header)
+                if mode in ("pair", "end"):
+                    self.assertEqual(header["DATE-END"], "2026-03-01T20:01:20.000")
+                else:
+                    self.assertNotIn("DATE-END", header)
+                if mode in ("pair", "mid"):
+                    self.assertEqual(header["DATE-AVG"], "2026-03-01T20:00:40.000")
+                else:
+                    self.assertNotIn("DATE-AVG", header)
+                if mode == "pair":
+                    self.assertEqual(header["EXPTOTAL"], 40)
 
     def test_panel_ranges_stack_and_export(self):
         paths = write_sequence(self.dir / "seq")  # f08 … f01 in time order

@@ -57,6 +57,9 @@ try {
             $entries["$id/$name"] = Join-Path $PluginSource "$id\$name"
         }
     }
+    foreach ($name in @('plugin.json', 'auto_detect/__init__.py', 'auto_detect/scan.py', 'auto_detect/linking.py', 'auto_detect/panel.py')) {
+        $entries["auto_detect/$name"] = Join-Path $PluginSource "auto_detect\$name"
+    }
     foreach ($name in @('NOTICE.txt', 'AUTHORS.md', 'BSD_LICENSE.txt', 'GPL-3.0.txt', 'LGPL_LICENSE.txt', 'MIT_LICENSE.txt')) {
         $entries["sep_base/licenses/$name"] = Join-Path $PluginSource "sep_base\licenses\$name"
     }

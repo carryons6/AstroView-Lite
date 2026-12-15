@@ -120,6 +120,7 @@ class Measurement:
     cutout: int | None = None
     cutout_shape: tuple[int, int] | None = None  # actual (height, width) after edge clipping
     elapsed_ms: float | None = None
+    aperture_flags: int | None = None
 
     def radius(self):
         return max(self.params["min_radius"], self.params["radius_per_r50"] * self.r50)
@@ -217,12 +218,12 @@ def _photometry(sep, data, m):
     mask = ~np.isfinite(stamp)
     stamp -= m.background
     stamp[mask] = 0
-    flux, error, _ = sep.sum_circle(stamp, [m.x - x0], [m.y - y0], [r], err=m.rms,
+    flux, error, flags = sep.sum_circle(stamp, [m.x - x0], [m.y - y0], [r], err=m.rms,
                                     mask=mask, gain=None, subpix=5)
     flux, error = float(flux[0]), float(error[0])
     if not (math.isfinite(flux) and math.isfinite(error)):
-        return None, None, None
-    return flux, error, flux / error if error > 0 else None
+        return None, None, None, int(flags[0])
+    return flux, error, (flux / error if error > 0 else None), int(flags[0])
 
 
 def _radec(wcs, x, y):
@@ -259,11 +260,11 @@ def measure(sep, data: np.ndarray, x: float, y: float, params=None, *, wcs=None)
     if best is None:
         return candidate
     try:
-        flux, error, snr = _photometry(sep, data, best)
+        flux, error, snr, flags = _photometry(sep, data, best)
     except (ValueError, RuntimeError, OverflowError) as exc:
         return replace(attempt, reason=f"孔径测光失败：{exc}")
     ra, dec = _radec(wcs, best.x, best.y)
-    return replace(best, ra=ra, dec=dec, flux=flux, flux_err=error, snr=snr,
+    return replace(best, ra=ra, dec=dec, flux=flux, flux_err=error, snr=snr, aperture_flags=flags,
                    elapsed_ms=(perf_counter() - start) * 1000)
 
 
@@ -308,7 +309,7 @@ def refine(sep, data: np.ndarray, x: float, y: float, params=None, *, r50=None, 
         found_at = replace(attempt, ok=True, x=wx, y=wy, r50=r50, fwhm=2 * r50,
                            background=float(found.background.globalback), rms=float(found.background.globalrms),
                            winpos_converged=True, cutout=2 * p["small_half"] + 1, cutout_shape=found.sub.shape)
-        flux, error, snr = _photometry(sep, data, found_at)
+        flux, error, snr, flags = _photometry(sep, data, found_at)
     except (ValueError, RuntimeError, OverflowError, FloatingPointError) as exc:
         return replace(attempt, reason=f"SEP 测量失败：{exc}")
     if flux is None or flux <= 0:
@@ -316,7 +317,7 @@ def refine(sep, data: np.ndarray, x: float, y: float, params=None, *, r50=None, 
     if snr is not None and snr < p["detect_sigma"]:
         return replace(attempt, reason=f"信噪比 {snr:.1f} 低于检测阈值 {p['detect_sigma']:.1f}")
     ra, dec = _radec(wcs, wx, wy)
-    return replace(found_at, ra=ra, dec=dec, flux=flux, flux_err=error, snr=snr,
+    return replace(found_at, ra=ra, dec=dec, flux=flux, flux_err=error, snr=snr, aperture_flags=flags,
                    elapsed_ms=(perf_counter() - start) * 1000)
 
 
@@ -345,6 +346,7 @@ class _Listeners:
 class CentroidService:
     def __init__(self, context):
         self._context = context
+        self._disabled = False
         self._sep = context.service("sep")
         self._overlay = context.overlay()
         self._params = self._read_settings()
@@ -363,6 +365,16 @@ class CentroidService:
         changed = getattr(parent(), "frameChanged", None) if callable(parent) else None
         if changed is not None:
             changed.connect(self._sync_frame)
+        if hasattr(context, "on_disable"):
+            context.on_disable(self._disable)
+
+    def _disable(self):
+        self._disabled = True
+        self._marks.clear()
+        self._frames.clear()
+        self._last = None
+        self._picks = _Listeners()
+        self._changes = _Listeners()
 
     def _read_settings(self):
         raw = self._context.setting(SETTINGS_KEY)
@@ -433,11 +445,16 @@ class CentroidService:
         self._changes.emit("cleared")
 
     def _sync_frame(self):
+        if self._disabled:
+            return None
         frame = self._context.frame()
-        key = (frame.path, frame.hdu, frame.plane, frame.width, frame.height) if frame else None
+        key = (frame.path, frame.hdu, frame.plane, frame.width, frame.height,
+               getattr(frame, "file_stamp", None)) if frame else None
         if key != self._frame_key:
             had_result = self._last is not None
-            if self._frame_key is not None and (self._marks or self._last is not None):
+            replaced = (key is not None and self._frame_key is not None and key[0] == self._frame_key[0]
+                        and key[-1] != self._frame_key[-1])
+            if not replaced and self._frame_key is not None and (self._marks or self._last is not None):
                 self._frames[self._frame_key] = (self._marks, self._last, self._draw_last)
             self._frame_key = key
             self._marks, self._last, self._draw_last = self._frames.pop(key, ([], None, False))
@@ -460,6 +477,8 @@ class CentroidService:
         result may still lie up to four semi-major axes away, so callers that
         need a strict radius check the distance themselves.
         """
+        if self._disabled:
+            return None
         params = dict(self._params)
         if max_offset is not None:
             spec = BY_NAME["max_offset"]
@@ -468,6 +487,8 @@ class CentroidService:
 
     def refine_at(self, data, x, y, *, r50=None, wcs=None, max_offset=None):
         """:func:`refine` (winpos from a known position) with the current parameters; draws nothing (1.4.0)."""
+        if self._disabled:
+            return None
         return refine(self._sep, np.asarray(data), x, y, self._params, r50=r50, max_offset=max_offset, wcs=wcs)
 
     def measure_current(self, x, y):

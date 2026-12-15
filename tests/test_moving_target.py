@@ -202,6 +202,39 @@ class ModelTests(unittest.TestCase):
             self.assertFalse(inside.outside)
             self.assertAlmostEqual(inside.x, 9.0, places=4)
 
+    def test_read_plane_uses_exact_indices_in_compressed_extension(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "cube.fits"
+            cube = np.arange(360, dtype=np.int16).reshape(2, 3, 6, 10)
+            fits.HDUList([fits.PrimaryHDU(), fits.CompImageHDU(cube)]).writeto(path)
+            data, hdu = mt.read_plane(path, None, 4)
+            self.assertEqual(hdu, 1)
+            np.testing.assert_array_equal(data, cube[1, 1])
+            for index in (-1, 6):
+                with self.assertRaisesRegex(ValueError, "平面"):
+                    mt.read_plane(path, 1, index)
+
+    def test_icrs_positions_round_trip_through_galactic_and_fk5_wcs(self):
+        for axes, system in ((["GLON-TAN", "GLAT-TAN"], ""), (["DEC--TAN", "RA---TAN"], "FK5")):
+            with self.subTest(axes=axes):
+                w = WCS(naxis=2)
+                w.wcs.ctype = axes
+                w.wcs.crval = [30, 55]
+                w.wcs.crpix, w.wcs.cdelt = [80, 60], [-0.001, 0.001]
+                if system:
+                    w.wcs.radesys = system
+                    w.wcs.equinox = 1975.0
+                w.wcs.set()
+                expected = w.pixel_to_world(25., 45.).icrs
+                sky = mt.pixel_to_sky(w, 25., 45.)
+                np.testing.assert_allclose(sky, (expected.ra.deg, expected.dec.deg), atol=1e-9, rtol=0)
+                np.testing.assert_allclose(mt.sky_to_pixel(w, *sky), (25., 45.), atol=1e-7, rtol=0)
+                # The anchors are ICRS; the destination WCS is not.
+                paths = [Path(f"{i}.fits") for i in range(3)]
+                marked = {p: position(p, 0, 0, lon=sky[0], lat=sky[1]) for p in paths[:2]}
+                sol = mt.solve(marked, paths, lambda _: None, settings(coords="sky", time_mode="index"))
+                np.testing.assert_allclose(xy(mt.predict(sol, paths[2], w)), (25., 45.), atol=1e-7, rtol=0)
+
     def test_polynomials_and_their_minimum_positions(self):
         times = np.array([0.0, 100.0, 250.0, 400.0, 700.0])
         x, y = 10 + 0.03 * times + 2e-5 * times ** 2, 20 - 0.01 * times
@@ -722,8 +755,9 @@ class TrackerTests(unittest.TestCase):
         self.assertFalse(self.shapes(OverlayCross))
         self.assertEqual(dict(self.tracker.hud_rows())["本帧"], "视场外")
         self.assertNotIn(paths[3], self.tracker.dismissed)
-        self.assertIn("视场外", self.tracker.csv_text())
-        self.assertIn("outside", self.tracker.txt_text())
+        self.assertNotIn("视场外", self.tracker.csv_text())
+        self.assertIn("视场外", self.tracker.csv_text(include_empty=True))
+        self.assertIn("outside", self.tracker.txt_text(include_empty=True))
         cells = self.tracker.panel.table_model._row_cells(3)[0]
         self.assertEqual(cells[1:4], ("视场外", "", ""))
 
@@ -902,7 +936,8 @@ class TrackerTests(unittest.TestCase):
             self.assertIn("20:00:01", model.index(len(frames) - 1, 2).data())
             self.assertNotIn(frames[len(frames) // 2], [call.args[0] for call in reads.call_args_list])
             self.assertLess(reads.call_count, len(frames) // 2)
-        self.assertEqual(len(self.tracker.csv_text().splitlines()), len(frames) + 1)
+        self.assertEqual(len(self.tracker.csv_text().splitlines()), 1)
+        self.assertEqual(len(self.tracker.csv_text(include_empty=True).splitlines()), len(frames) + 1)
 
     def test_open_single_file_updates_panel_when_scan_finishes_later(self):
         old = write_sequence(self.dir / "old", count=3)
@@ -985,12 +1020,14 @@ class TrackerTests(unittest.TestCase):
         written = self.tracker.export_csv()
         self.assertEqual(written, target.with_suffix(".csv"))
         lines = written.read_text(encoding="utf-8-sig").splitlines()
-        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(lines), 3)
         self.assertTrue(lines[0].startswith("序号,文件,状态,参与拟合,时刻,MJD,时刻来源,X,Y"))
         first = lines[1].split(",")
         self.assertEqual(first[:4], ["1", str(frames[0]), "单击", "是"])
         self.assertEqual(first[6], "TMID")
-        self.assertEqual(lines[4].split(",")[2], "预测")
+        diagnostic = self.tracker.csv_text(include_empty=True).splitlines()
+        self.assertEqual(len(diagnostic), 5)
+        self.assertEqual(diagnostic[4].split(",")[2], "预测")
 
     def test_sep_values_columns_and_txt_export(self):
         truth = write_sequence(self.dir / "seq", count=5)
